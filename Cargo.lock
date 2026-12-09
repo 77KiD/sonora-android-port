@@ -7593,6 +7593,7 @@ dependencies = [
  "fastrand",
  "futures",
  "gpui",
+ "getrandom 0.3.4",
  "i18n",
  "icons",
  "image",
