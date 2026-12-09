@@ -5,8 +5,7 @@ use std::time::Duration;
 
 use cli::commands::{
     self, Item, Kind, Level, PhoneCommand, PlaybackCommand, PlaylistCommand, ProviderCommand,
-    QueueCommand,
-    Request, SearchQuery, SessionCommand, Switch, Time, Watch,
+    QueueCommand, Request, SearchQuery, SessionCommand, Switch, Time, Watch,
 };
 use cli::wire::{
     self, Current, Failure, LyricsStatus, QueueEntry, QueueEntryKind, QueueSnapshot, Reply,
@@ -200,7 +199,7 @@ impl Control {
             Request::Playback(PlaybackCommand::Here) => {
                 let devices = Sonora::global(cx).devices.clone();
                 if devices.read(cx).steered().is_some() {
-                    devices.update(cx, |devices, cx| devices.take_back(cx));
+                    devices.update(cx, |devices, cx| devices.take_over(cx));
                     Reply::Done
                 } else {
                     Reply::Failed(Failure::NoCurrentTrack)
@@ -224,7 +223,12 @@ impl Control {
                     PhoneCommand::History => {
                         let history = Sonora::global(cx).history.clone();
                         let history = history.read(cx);
-                        history.tracks().iter().take(PHONE_HISTORY).map(wire_track).collect()
+                        history
+                            .tracks()
+                            .iter()
+                            .take(PHONE_HISTORY)
+                            .map(wire_track)
+                            .collect()
                     }
                     _ => {
                         let liked = self.library.read(cx).liked_tracks();
