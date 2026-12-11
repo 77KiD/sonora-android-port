@@ -217,6 +217,7 @@ toast-share-failed = The server could not make a share link
 toast-universal-link-failed = sono.rs could not find it
 toast-lyrics-copied = Lyrics copied
 toast-link-sign-in = Sign in to { $name } to open this link
+toast-favorite-sign-in = { $name } is not signed in on this computer, so this song cannot play here
 toast-keybind-taken = { $name } no longer has that shortcut
 toast-link-unreadable = That link does not lead anywhere Sonora can open
 toast-theme-link-unreadable = That theme link is damaged or holds something other than a theme

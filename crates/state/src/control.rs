@@ -84,6 +84,8 @@ enum Place {
     Queue(QueuePlacement),
     /// Not played at all: liked, as the phone app asks for a song liked there.
     Like,
+    /// Not played at all: unliked, as the phone app asks for a song unliked there.
+    Unlike,
 }
 
 /// An item to queue, checked on the main thread and fetched on tokio.
@@ -218,6 +220,41 @@ impl Control {
             Request::Phone(PhoneCommand::Like(link)) => {
                 return self.enqueue(vec![Item::Link(link)], Place::Like, reply, cx);
             }
+            Request::Phone(PhoneCommand::Unlike(link)) => {
+                if let Some(current) = self.session.read(cx).provider_slug() {
+                    let favorites = Sonora::global(cx).favorites.clone();
+                    favorites.update(cx, |favorites, cx| {
+                        favorites.remove_from_phone(current, &link, cx)
+                    });
+                }
+                return self.enqueue(vec![Item::Link(link)], Place::Unlike, reply, cx);
+            }
+            // The phone says which provider a song is liked on. The one signed in here likes it
+            // through the library, and another one is only written down among the favorites.
+            Request::Phone(PhoneCommand::Favorite {
+                provider,
+                link,
+                track,
+            }) => {
+                if self.session.read(cx).provider_slug() == Some(provider.as_str()) {
+                    return self.enqueue(vec![Item::Link(link)], Place::Like, reply, cx);
+                }
+                let favorites = Sonora::global(cx).favorites.clone();
+                favorites.update(cx, |favorites, cx| {
+                    favorites.add_from_phone(&provider, link, track, cx)
+                });
+                Reply::Done
+            }
+            Request::Phone(PhoneCommand::Unfavorite { provider, link }) => {
+                let favorites = Sonora::global(cx).favorites.clone();
+                favorites.update(cx, |favorites, cx| {
+                    favorites.remove_from_phone(&provider, &link, cx)
+                });
+                if self.session.read(cx).provider_slug() == Some(provider.as_str()) {
+                    return self.enqueue(vec![Item::Link(link)], Place::Unlike, reply, cx);
+                }
+                Reply::Done
+            }
             Request::Phone(listed) => {
                 let tracks: Vec<wire::Track> = match listed {
                     PhoneCommand::History => {
@@ -230,7 +267,11 @@ impl Control {
                             .map(wire_track)
                             .collect()
                     }
-                    _ => {
+                    PhoneCommand::Favorites
+                    | PhoneCommand::Like(_)
+                    | PhoneCommand::Unlike(_)
+                    | PhoneCommand::Favorite { .. }
+                    | PhoneCommand::Unfavorite { .. } => {
                         let liked = self.library.read(cx).liked_tracks();
                         liked.iter().take(PHONE_FAVORITES).map(wire_track).collect()
                     }
@@ -772,6 +813,20 @@ impl Control {
             .collect())
     }
 
+    /// Plays what a link of the provider signed in now points at, as `sonora play <link>` does.
+    /// Nothing waits for the answer, so a link that cannot play is only logged.
+    pub fn play_link(&mut self, link: String, cx: &mut Context<Self>) {
+        let (reply, answered) = oneshot::channel();
+        self.enqueue(vec![Item::Link(link)], Place::Now, reply, cx);
+        cx.background_executor()
+            .spawn(async move {
+                if let Ok(Reply::Failed(failure)) = answered.await {
+                    log::warn!("control: cannot play a favorite: {failure:?}");
+                }
+            })
+            .detach();
+    }
+
     /// Lists the providers or tells the current one at once. A switch answers once the session
     /// has signed in, or failed to, so a script can go on to use the provider it asked for.
     fn provider(
@@ -892,9 +947,10 @@ impl Control {
         if tracks.is_empty() {
             return;
         }
-        if matches!(placement, Place::Like) {
+        if let Place::Like | Place::Unlike = placement {
+            let saved = matches!(placement, Place::Like);
             self.library
-                .update(cx, |library, cx| library.save_tracks(tracks, true, cx));
+                .update(cx, |library, cx| library.save_tracks(tracks, saved, cx));
             return;
         }
         // with nothing playing the tracks start by themselves, so only a queue that already
@@ -909,7 +965,7 @@ impl Control {
                 }
             }
             Place::Queue(placement) => playback.enqueue_tracks(tracks, origin, placement, cx),
-            Place::Like => {}
+            Place::Like | Place::Unlike => {}
         });
     }
 }

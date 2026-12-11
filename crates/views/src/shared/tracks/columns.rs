@@ -98,6 +98,12 @@ const LIKED_AT: ColumnSpec<TrackField> = ColumnSpec {
     ..ADDED_AT
 };
 
+/// The day a song was liked, for the favorites of every provider, which date each row by it.
+const LIKED_ON: ColumnSpec<TrackField> = ColumnSpec {
+    header: "column-date-liked",
+    ..ADDED_AT
+};
+
 const ADDED_BY: ColumnSpec<TrackField> = ColumnSpec {
     field: TrackField::AddedBy,
     key: "added-by",
@@ -197,6 +203,9 @@ pub(crate) const STATION_COLUMNS: &[ColumnSpec<TrackField>] = &[INDEX, COVER, TI
 pub(crate) const HISTORY_COLUMNS: &[ColumnSpec<TrackField>] = &[
     INDEX, COVER, TITLE, ARTISTS, ALBUM, GENRE, PLAYED_AT, DURATION,
 ];
+
+pub(crate) const FAVORITES_COLUMNS: &[ColumnSpec<TrackField>] =
+    &[INDEX, COVER, TITLE, ARTISTS, ALBUM, LIKED_ON, DURATION];
 
 pub(crate) const ARTIST_COLUMNS: &[ColumnSpec<TrackField>] = &[
     INDEX,

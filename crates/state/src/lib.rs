@@ -14,6 +14,7 @@ mod discord;
 mod downloads;
 mod drm;
 mod equalizer;
+mod favorites;
 mod folder;
 mod genre;
 mod history;
@@ -78,6 +79,7 @@ pub use downloads::{
 };
 pub use drm::{CdmState, Drm};
 pub use equalizer::{DeviceRule, Equalizer, RuleDevice, Sound};
+pub use favorites::{Entry as Favorite, Favorites, Song as FavoriteSong};
 pub use folder::FolderShuffle;
 pub use genre::{BrowsePage, GenreDetails, Genres};
 pub use history::{History, HistoryState};
@@ -317,6 +319,8 @@ pub struct Sonora {
     pub links: Entity<Links>,
     pub listening: Entity<Listening>,
     pub history: Entity<History>,
+    /// The songs liked on every streaming provider, written down on this computer.
+    pub favorites: Entity<Favorites>,
     pub lyrics: Entity<Lyrics>,
     pub network: Entity<Network>,
     pub outputs: Entity<Outputs>,
@@ -373,6 +377,7 @@ pub fn init(
         settings.watch_files(cx);
         settings.report_broken(cx);
         settings.save_state_on_quit(cx);
+        settings.offer_favorites(cx);
         settings
     });
     let session =
@@ -544,6 +549,15 @@ pub fn init(
     let links = cx.new(|cx| Links::new(session.clone(), devices.clone(), settings.clone(), cx));
     let ahead = cx.new(|cx| Ahead::new(session.clone(), library.clone(), cx));
     let control = cx.new(|cx| Control::new(session.clone(), playback.clone(), library.clone(), cx));
+    let favorites = cx.new(|cx| {
+        Favorites::new(
+            session.clone(),
+            library.clone(),
+            playback.clone(),
+            io.clone(),
+            cx,
+        )
+    });
     discord::attach(
         playback.clone(),
         settings.clone(),
@@ -572,6 +586,7 @@ pub fn init(
         links,
         listening,
         history,
+        favorites,
         lyrics,
         network,
         outputs,

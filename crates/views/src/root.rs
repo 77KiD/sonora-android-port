@@ -3,9 +3,9 @@ use gpui::{App, Font, FontFallbacks, SharedString, StyleRefinement, font, prelud
 use gpui::{Pixels, Window, deferred, div};
 use input::{
     CloseWindow, MinimizeWindow, NavigateBack, NavigateForward, OpenAlbums, OpenArtists,
-    OpenFilter, OpenHistory, OpenHome, OpenPlaylists, OpenRadio, OpenSearch, OpenSettings,
-    OpenSongs, Refresh, ShowMembers, Throttle as _, ToggleComments, ToggleFullscreen, ToggleLyrics,
-    TogglePowerbar, ToggleQueue, ToggleSidebar, ToggleWindowFullscreen, ZoomWindow,
+    OpenFavorites, OpenFilter, OpenHistory, OpenHome, OpenPlaylists, OpenRadio, OpenSearch,
+    OpenSettings, OpenSongs, Refresh, ShowMembers, Throttle as _, ToggleComments, ToggleFullscreen,
+    ToggleLyrics, TogglePowerbar, ToggleQueue, ToggleSidebar, ToggleWindowFullscreen, ZoomWindow,
 };
 use music::TrackId;
 use music::features::Playcounts;
@@ -47,8 +47,9 @@ use crate::shared::widevine::WidevinePrompt;
 use crate::shells::Shell;
 use crate::shells::workspace::Workspace;
 use crate::{
-    Adaptive, ArtistView, DetailView, EqualizerView, FolderView, FullscreenView, GenreView,
-    HistoryView, HomeView, LibraryView, LoginView, ReleasesView, SettingsView, SongView, UserView,
+    Adaptive, ArtistView, DetailView, EqualizerView, FavoritesView, FolderView, FullscreenView,
+    GenreView, HistoryView, HomeView, LibraryView, LoginView, ReleasesView, SettingsView, SongView,
+    UserView,
 };
 
 /// How much smaller than its size the fullscreen player starts as it opens, zooming up to fill
@@ -63,6 +64,7 @@ const TOAST_LAYER: usize = 1;
 struct Screens {
     home: Entity<HomeView>,
     history: Entity<HistoryView>,
+    favorites: Entity<FavoritesView>,
     releases: Entity<ReleasesView>,
     customize: Entity<CustomizeView>,
     library: Entity<LibraryView>,
@@ -303,6 +305,8 @@ impl Root {
         let home = cx.new(|cx| HomeView::new(home_state, playback.clone(), cx));
         let history = Sonora::global(cx).history.clone();
         let history = cx.new(|cx| HistoryView::new(history, playback.clone(), window, cx));
+        let favorites = Sonora::global(cx).favorites.clone();
+        let favorites = cx.new(|cx| FavoritesView::new(favorites, playback.clone(), window, cx));
         let releases = Sonora::global(cx).releases.clone();
         let releases = cx.new(|cx| ReleasesView::new(releases, playback.clone(), cx));
         let radio = cx.new(|cx| RadioView::new(playback.clone(), window, cx));
@@ -462,6 +466,7 @@ impl Root {
             screens: Screens {
                 home,
                 history,
+                favorites,
                 releases,
                 customize,
                 library: library_view,
@@ -828,6 +833,7 @@ impl Root {
                 let history = Sonora::global(cx).history.clone();
                 Box::new(move |cx| matches!(history.read(cx).state(), HistoryState::Loading))
             }
+            Destination::Favorites => shelf(Shelf::Streaming),
             Destination::Releases => {
                 let releases = Sonora::global(cx).releases.clone();
                 Box::new(move |cx| releases.read(cx).is_loading())
@@ -887,6 +893,11 @@ impl Root {
             Destination::History => {
                 let history = Sonora::global(cx).history.clone();
                 history.update(cx, |history, cx| history.reload(cx));
+            }
+            // the liked songs of the provider signed in are read again, and written down as
+            // they land
+            Destination::Favorites => {
+                library.update(cx, |library, cx| library.reload(Shelf::Streaming, cx));
             }
             Destination::Releases => {
                 let releases = Sonora::global(cx).releases.clone();
@@ -1182,6 +1193,11 @@ impl Root {
                 history.update(cx, |history, cx| history.refresh(cx));
                 toolbar = Some(history.read(cx).toolbar());
                 history.into()
+            }
+            Destination::Favorites => {
+                let favorites = self.screens.favorites.clone();
+                toolbar = Some(favorites.read(cx).toolbar());
+                favorites.into()
             }
             Destination::Releases => {
                 let releases = self.screens.releases.clone();
@@ -1807,6 +1823,7 @@ impl Render for Root {
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| this.open_settings(cx)))
             .on_action(|_: &OpenHome, _, cx| navigate(Destination::Home, cx))
             .on_action(|_: &OpenHistory, _, cx| navigate(Destination::History, cx))
+            .on_action(|_: &OpenFavorites, _, cx| navigate(Destination::Favorites, cx))
             .on_action(|_: &OpenSongs, _, cx| navigate(Destination::Library(LibraryTab::Songs), cx))
             .on_action(|_: &OpenAlbums, _, cx| {
                 navigate(Destination::Library(LibraryTab::Albums), cx)

@@ -19,9 +19,13 @@ use crate::single::Asked;
 use state::phone::{self, PORT};
 /// What a phone says first, followed by the code.
 const HELLO: &str = "sonora-link 1 ";
-/// What a phone broadcasts to find a Sonora, and what one answers with ahead of its name.
 /// What a phone says in place of a command to be told when this computer pushes to it.
 const WAIT: &str = "wait";
+/// What a phone says in place of `wait` to be told as well when the liked songs here change.
+/// A phone that says only `wait` is never sent the word for that, since an older app hangs up
+/// on any line it does not know.
+const WAIT_FAVORITES: &str = "wait favorites";
+/// What a phone broadcasts to find a Sonora, and what one answers with ahead of its name.
 const ASK: &[u8] = b"sonora-link?";
 const ANSWER: &str = "sonora-link ";
 /// How long a connection has to say who it is and what it wants.
@@ -177,8 +181,10 @@ fn serve(connection: &TcpStream, code: &str, commands: &UnboundedSender<Asked>) 
     if (&mut reader).take(1 << 16).read_line(&mut line).is_err() {
         return;
     }
-    if line.trim() == WAIT {
-        return wait(connection);
+    match line.trim() {
+        WAIT => return wait(connection, false),
+        WAIT_FAVORITES => return wait(connection, true),
+        _ => {}
     }
     let reply = match wire::receive::<Request>(&mut line.as_bytes()) {
         Ok(Request::Watch(watch)) => return follow(connection, watch, commands),
@@ -203,16 +209,26 @@ fn serve(connection: &TcpStream, code: &str, commands: &UnboundedSender<Asked>) 
     }
 }
 
-/// Keeps a phone that has the app open told of every push, with a word in between so a phone
-/// that went away is noticed.
-fn wait(connection: &TcpStream) {
+/// Keeps a phone that has the app open told of every push, and of every change to the liked
+/// songs when it asked for `favorites`, with a word in between so a phone that went away is
+/// noticed. What happened before it began to wait is not told.
+fn wait(connection: &TcpStream, favorites: bool) {
     let _waiting = phone::Waiting::begin();
-    let mut seen = phone::pushes();
+    let mut seen = phone::heard();
     loop {
-        let now = phone::pushed(seen, Duration::from_secs(10));
-        let word: &[u8] = if now > seen { b"push\n" } else { b"ping\n" };
+        let now = phone::wait_past(seen, favorites, Duration::from_secs(10));
+        let mut words = String::new();
+        if now.pushes > seen.pushes {
+            words.push_str("push\n");
+        }
+        if favorites && now.favorites > seen.favorites {
+            words.push_str("favorites\n");
+        }
+        if words.is_empty() {
+            words.push_str("ping\n");
+        }
         seen = now;
-        if (&*connection).write_all(word).is_err() {
+        if (&*connection).write_all(words.as_bytes()).is_err() {
             return;
         }
     }

@@ -57,6 +57,7 @@ runtime-hours = { $hours }h { $minutes }m
 
 # navigation
 nav-history = Recents
+nav-favorites = Favorites
 nav-releases = New Releases
 nav-home = Home
 nav-new = Editors' Picks
@@ -176,6 +177,8 @@ column-tracks = Tracks
 filter-history = Filter listening history
 history-empty = Tracks you play will appear here.
 history-not-loaded = Listening history could not be loaded.
+filter-favorites-page = Filter favorites
+favorites-empty = Songs you like on any service will appear here.
 filter-stations = Filter radio stations
 stations-empty = Add a station by its stream address, or import a playlist of stations.
 stations-not-loaded = Radio stations could not be loaded.

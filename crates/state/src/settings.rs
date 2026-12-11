@@ -1232,6 +1232,9 @@ struct StateValues {
     /// Whether the tag editor puts back the dates of the files it rewrites, as the listener
     /// last left its checkbox.
     keep_tag_dates: bool,
+    /// Whether the Favorites row was put into a sidebar arranged before it existed, so a row
+    /// the listener took out afterwards stays out.
+    favorites_offered: bool,
 }
 
 impl Default for StateValues {
@@ -1268,6 +1271,7 @@ impl Default for StateValues {
             equalizer_advanced: false,
             equalizer_scratch: None,
             keep_tag_dates: false,
+            favorites_offered: false,
         }
     }
 }
@@ -2438,6 +2442,24 @@ impl AppSettings {
         }
         self.values.panels = stored;
         self.schedule_save(cx);
+    }
+
+    /// Puts the Favorites row into the sidebar once, after History, for a listener whose bars
+    /// were arranged before the page existed and so do not hold it. A first run has it from
+    /// the defaults.
+    pub fn offer_favorites(&mut self, cx: &mut Context<Self>) {
+        if self.state.favorites_offered || !self.writable {
+            return;
+        }
+        if let Some(stored) = &self.values.panels
+            && Panels::before_favorites(stored)
+        {
+            let mut panels = Panels::read(stored);
+            panels.show(Item::Favorites);
+            self.set_panels(panels, cx);
+        }
+        self.state.favorites_offered = true;
+        self.schedule_state_save(cx);
     }
 
     /// Puts the bars back the way a first run has them.

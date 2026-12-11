@@ -61,6 +61,7 @@ keybind-navigate-forward = 前進
 keybind-open-home = 前往首頁
 keybind-open-search = 搜尋
 keybind-open-history = 前往最近播放
+keybind-open-favorites = 前往收藏
 keybind-open-songs = 前往歌曲
 keybind-open-albums = 前往專輯
 keybind-open-artists = 前往藝人

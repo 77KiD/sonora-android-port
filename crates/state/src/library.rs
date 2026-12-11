@@ -142,6 +142,11 @@ struct Held {
     edits: Vec<(TrackId, Option<Track>)>,
     /// Whether the favorite songs of a `Shape::Catalog` shelf are still being read.
     starring: bool,
+    /// Whether the favorite songs of a `Shape::Catalog` shelf were read from the provider since
+    /// the shelf was emptied, so an empty set of them is known to be empty rather than unread.
+    starred_read: bool,
+    /// The provider whose rows the shelf holds, once a load or a snapshot put any there.
+    provider: Option<&'static str>,
     tasks: Vec<Task<()>>,
     /// When the last load started, so a refresh can tell a load worth waiting for from one
     /// that has stalled.
@@ -179,6 +184,8 @@ impl Held {
             starred: Starred::default(),
             edits: Vec::new(),
             starring: false,
+            starred_read: false,
+            provider: None,
             tasks: Vec::new(),
             started: None,
             again: None,
@@ -2025,6 +2032,7 @@ impl Library {
                     albums.len(),
                     artists.len()
                 );
+                held.provider = Some(provider);
                 held.shape = shape;
                 held.expected = totals;
                 held.stale = parts.into_iter().collect();
@@ -2701,8 +2709,6 @@ impl Library {
         result
     }
 
-    /// Favorites every track not yet a favorite, or takes every favorite out. Taking them out
-    /// is reported in one toast with an Undo.
     /// The liked songs of the streaming provider, in the order the library holds them. Empty
     /// while they are not read in.
     pub fn liked_tracks(&self) -> Arc<Vec<Track>> {
@@ -2712,6 +2718,37 @@ impl Library {
             .unwrap_or_default()
     }
 
+    /// The provider of the streaming shelf and its liked songs, once a read of them from the
+    /// provider has finished. `None` while they are still on their way or only a snapshot of
+    /// the last run stands in for them, and when the read failed and left no songs, since an
+    /// empty set then says nothing about what the account likes.
+    pub fn settled_likes(&self) -> Option<(&'static str, Arc<Vec<Track>>)> {
+        let held = self.held(Shelf::Streaming);
+        let provider = held.provider?;
+        if held.reading_favorites() {
+            return None;
+        }
+        let tracks = held.favorites()?.tracks.share();
+        if tracks.is_empty() {
+            let known = match held.shape {
+                Shape::Saved => held.ready().is_some_and(|ready| {
+                    !held.stale.contains(&LibraryPart::Tracks)
+                        && !ready
+                            .problems
+                            .iter()
+                            .any(|problem| problem.part == LibraryPart::Tracks)
+                }),
+                Shape::Catalog(_) => held.starred_read,
+            };
+            if !known {
+                return None;
+            }
+        }
+        Some((provider, tracks))
+    }
+
+    /// Favorites every track not yet a favorite, or takes every favorite out. Taking them out
+    /// is reported in one toast with an Undo.
     pub fn save_tracks(&mut self, tracks: Vec<Track>, saved: bool, cx: &mut Context<Self>) {
         // read everything first, so the row index is built once
         let mut seen: HashSet<TrackId> = HashSet::new();
@@ -5357,7 +5394,9 @@ impl Library {
         // a change whose request is still out may be missed by the read about to start; one
         // the provider has answered is in what it reads
         let asked: HashSet<TrackId> = self.pending.keys().cloned().collect();
+        let provider = self.provider_of(shelf, cx);
         let held = self.held_mut(shelf);
+        held.provider = provider;
         held.shape = shape;
         held.arrival = arrival;
         held.started = Some(Instant::now());
@@ -5618,6 +5657,7 @@ impl Library {
         }
         if star(held, landed) {
             if part == LibraryPart::Tracks && held.shape.is_catalog() {
+                held.starred_read = true;
                 held.reapply_edits();
             }
             self.keep(shelf, Kind::Starred, part, cx);

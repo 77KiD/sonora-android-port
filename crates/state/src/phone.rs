@@ -4,7 +4,7 @@
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 /// The port phones are answered on.
@@ -60,9 +60,21 @@ pub fn address() -> Option<IpAddr> {
     socket.local_addr().ok().map(|address| address.ip())
 }
 
-/// How many times this computer has asked the phone to go on with what plays here.
-static PUSHES: Mutex<u64> = Mutex::new(0);
-static PUSHED: Condvar = Condvar::new();
+/// What waiting phones have been told of so far, as counts that only grow, so a phone that
+/// waits notes where they stood and sees each change after that.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct News {
+    /// How many times this computer has asked the phone to go on with what plays here.
+    pub pushes: u64,
+    /// How many times the liked songs of the provider signed in here have changed.
+    pub favorites: u64,
+}
+
+static NEWS: Mutex<News> = Mutex::new(News {
+    pushes: 0,
+    favorites: 0,
+});
+static ARRIVED: Condvar = Condvar::new();
 /// The phones that wait for such a push right now: the app is open in front on them.
 static WAITING: AtomicUsize = AtomicUsize::new(0);
 
@@ -82,26 +94,39 @@ impl Drop for Waiting {
     }
 }
 
+fn news() -> MutexGuard<'static, News> {
+    NEWS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Asks every waiting phone to go on with what plays here. `false` when no phone waits.
 pub fn push() -> bool {
     if WAITING.load(Ordering::SeqCst) == 0 {
         return false;
     }
-    *PUSHES.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) += 1;
-    PUSHED.notify_all();
+    news().pushes += 1;
+    ARRIVED.notify_all();
     true
 }
 
-/// The count of pushes so far, for a phone to wait past.
-pub fn pushes() -> u64 {
-    *PUSHES.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+/// Tells the waiting phones that asked for it that the liked songs here changed, so they read
+/// them again.
+pub fn favorites_changed() {
+    news().favorites += 1;
+    ARRIVED.notify_all();
 }
 
-/// Waits for a push after the `seen` ones, for `patience` at most, and gives the count then.
-pub fn pushed(seen: u64, patience: Duration) -> u64 {
-    let pushes = PUSHES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let (pushes, _) = PUSHED
-        .wait_timeout_while(pushes, patience, |pushes| *pushes <= seen)
+/// The news so far, for a phone to wait past.
+pub fn heard() -> News {
+    *news()
+}
+
+/// Waits for news after `seen`, for `patience` at most, and gives the news then. A phone that
+/// did not ask for favorites is only woken by a push.
+pub fn wait_past(seen: News, favorites: bool, patience: Duration) -> News {
+    let (now, _) = ARRIVED
+        .wait_timeout_while(news(), patience, |now| {
+            now.pushes <= seen.pushes && (!favorites || now.favorites <= seen.favorites)
+        })
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    *pushes
+    *now
 }

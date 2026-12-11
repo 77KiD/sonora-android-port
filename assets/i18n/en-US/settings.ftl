@@ -61,6 +61,7 @@ keybind-navigate-forward = Go forward
 keybind-open-home = Go to Home
 keybind-open-search = Search
 keybind-open-history = Go to Recents
+keybind-open-favorites = Go to Favorites
 keybind-open-songs = Go to Songs
 keybind-open-albums = Go to Albums
 keybind-open-artists = Go to Artists

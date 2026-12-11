@@ -36,8 +36,8 @@ use crate::shared::blend::{Joined, Reach};
 use crate::shared::pins::{Pinned as _, origin_tag};
 
 pub(crate) use columns::{
-    HISTORY_COLUMNS, LIBRARY_COLUMNS, SONGS_COLUMNS, STATION_COLUMNS, TrackField, album_columns,
-    artist_columns, playlist_columns,
+    FAVORITES_COLUMNS, HISTORY_COLUMNS, LIBRARY_COLUMNS, SONGS_COLUMNS, STATION_COLUMNS,
+    TrackField, album_columns, artist_columns, playlist_columns,
 };
 pub(crate) use sieve::TrackSieve;
 pub(crate) use sort::initial;
@@ -288,6 +288,8 @@ fn forget(
 }
 
 type Whence = Rc<dyn Fn(&App) -> Option<Origin>>;
+/// The menu a page makes itself for the rows it picks, or `None` to leave them the shared one.
+type OwnMenu = Rc<dyn Fn(&[usize], &App) -> Option<Menu>>;
 
 pub(crate) struct TrackSource {
     columns: &'static [ColumnSpec<TrackField>],
@@ -308,6 +310,8 @@ pub(crate) struct TrackSource {
     /// Whether the rows are the listener's radio stations, which they put in order by dragging.
     stations: bool,
     menu: ItemMenu,
+    /// The page's own menu for rows the shared one cannot act on.
+    own_menu: Option<OwnMenu>,
     table: Option<WeakEntity<TableState<TrackSource>>>,
     sieve: TrackSieve,
     spread: RefCell<Option<Spread>>,
@@ -401,6 +405,7 @@ impl TrackSource {
             history: None,
             stations: false,
             menu: ItemMenu::new(playlist_scrollbar, cx),
+            own_menu: None,
             table: None,
             sieve: TrackSieve::default(),
             spread: RefCell::new(None),
@@ -617,6 +622,16 @@ impl TrackSource {
 
     pub(crate) fn with_history(mut self, history: Entity<History>) -> Self {
         self.history = Some(history);
+        self
+    }
+
+    /// Lets the page make the menu of the rows it picks, for rows that are not songs of the
+    /// provider signed in now and so are nothing the shared menu can play or save.
+    pub(crate) fn with_own_menu(
+        mut self,
+        menu: impl Fn(&[usize], &App) -> Option<Menu> + 'static,
+    ) -> Self {
+        self.own_menu = Some(Rc::new(menu));
         self
     }
 
@@ -1207,6 +1222,9 @@ impl TableSource for TrackSource {
     }
 
     fn context_menu(&self, rows: &[usize], visible: &[TrackField], cx: &App) -> Option<Menu> {
+        if let Some(menu) = self.own_menu.as_ref().and_then(|own| own(rows, cx)) {
+            return Some(menu);
+        }
         let tracks: Vec<Track> = rows.iter().filter_map(|&row| self.at(row, cx)).collect();
         if tracks.is_empty() {
             return None;

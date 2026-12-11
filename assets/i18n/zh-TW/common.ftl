@@ -56,6 +56,7 @@ runtime-hours = { $hours } 小時 { $minutes } 分
 
 # navigation
 nav-history = 最近播放
+nav-favorites = 收藏
 nav-home = 首頁
 nav-new = 編輯精選
 nav-search = 搜尋
@@ -168,6 +169,8 @@ column-tracks = 歌曲總數
 filter-history = 篩選聆聽紀錄
 history-empty = 你播放的歌曲會顯示在這裡。
 history-not-loaded = 聆聽紀錄載入失敗。
+filter-favorites-page = 篩選收藏
+favorites-empty = 你在任何服務上收藏的歌曲會顯示在這裡。
 history-clear = 清空歷史紀錄
 history-clear-title = 清空聆聽紀錄
 history-clear-confirm = 此裝置上的所有播放紀錄將被移除。此操作無法復原。

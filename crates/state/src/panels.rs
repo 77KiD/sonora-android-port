@@ -42,6 +42,8 @@ pub enum Item {
     Picks,
     Releases,
     History,
+    /// The songs liked on every streaming provider, written down on this computer.
+    Favorites,
     Settings,
     Songs,
     Albums,
@@ -148,12 +150,13 @@ impl Slot {
 }
 
 impl Item {
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 25] = [
         Self::Home,
         Self::Search,
         Self::Picks,
         Self::Releases,
         Self::History,
+        Self::Favorites,
         Self::Settings,
         Self::Songs,
         Self::Albums,
@@ -186,6 +189,7 @@ impl Item {
             Self::Picks => "new",
             Self::Releases => "releases",
             Self::History => "history",
+            Self::Favorites => "favorites",
             Self::Settings => "settings",
             Self::Songs => "songs",
             Self::Albums => "albums",
@@ -238,7 +242,7 @@ impl Default for Panels {
                 vec![Back, Forward, Refresh],
                 Vec::new(),
                 Vec::new(),
-                vec![Home, Search, History],
+                vec![Home, Search, History, Favorites],
                 vec![Songs, Albums, Artists, Playlists, Radio],
                 vec![Sessions, Comments, Lyrics, Queue],
                 vec![Fullscreen],
@@ -265,6 +269,15 @@ impl Panels {
             panels.hide(Item::Sessions);
         }
         panels
+    }
+
+    /// Whether the arrangement was stored by a Sonora that had no Favorites page yet, which is
+    /// when no slot names it.
+    pub(crate) fn before_favorites(stored: &StoredPanels) -> bool {
+        !stored
+            .values()
+            .flatten()
+            .any(|id| id == Item::Favorites.id())
     }
 
     /// Reads a stored arrangement leniently. An unknown id, an item in a slot that cannot hold it
@@ -460,5 +473,35 @@ mod tests {
         let panels = Panels::read(&emptied);
         assert!(panels.slot(Slot::PlayerEnd).is_empty());
         assert!(!panels.holds(Item::Fullscreen));
+    }
+
+    #[test]
+    fn a_sidebar_arranged_before_favorites_takes_it_after_history() {
+        let mut older = Panels::default();
+        older.hide(Item::Favorites);
+        older.place(Item::Settings, None, Slot::Sidebar, 1);
+        let stored = older.stored();
+        assert!(Panels::before_favorites(&stored));
+
+        let mut panels = Panels::read(&stored);
+        assert_eq!(panels.show(Item::Favorites), Some(Slot::Sidebar));
+        assert_eq!(
+            panels.slot(Slot::Sidebar),
+            [
+                Item::Home,
+                Item::Settings,
+                Item::Search,
+                Item::History,
+                Item::Favorites
+            ]
+        );
+        assert!(!Panels::before_favorites(&panels.stored()));
+    }
+
+    #[test]
+    fn a_sidebar_that_took_favorites_out_is_not_arranged_before_it() {
+        let mut panels = Panels::default();
+        panels.place(Item::Favorites, None, Slot::TitleEnd, 0);
+        assert!(!Panels::before_favorites(&panels.stored()));
     }
 }

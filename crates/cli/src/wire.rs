@@ -340,7 +340,7 @@ pub enum State {
 
 /// A track as the CLI shows it, kept apart from `music::Track` so its internals never leak
 /// into the contract.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Track {
     pub id: Option<String>,
     pub title: String,
@@ -665,5 +665,51 @@ mod tests {
         let printed = serde_json::to_string(&queue).unwrap();
         assert!(printed.contains("\"kind\":\"queued\""), "{printed}");
         assert!(printed.contains("\"kind\":\"suggested\""), "{printed}");
+    }
+
+    /// The phone app writes these lines by hand, so their shape is pinned here.
+    #[test]
+    fn phone_favorite_requests_keep_their_shape() {
+        use crate::commands::PhoneCommand;
+
+        let read = |text: &str| serde_json::from_str::<Request>(text).unwrap();
+        assert_eq!(
+            read(r#"{"phone":{"unlike":"https://example.com/track/1"}}"#),
+            Request::Phone(PhoneCommand::Unlike(
+                "https://example.com/track/1".to_owned()
+            ))
+        );
+        assert_eq!(
+            read(
+                r#"{"phone":{"favorite":{"provider":"tidal","link":"https://example.com/track/1",
+                "track":{"id":"1","title":"Song","artists":["Artist"],"album":"Album",
+                "cover":null,"duration":200}}}}"#
+            ),
+            Request::Phone(PhoneCommand::Favorite {
+                provider: "tidal".to_owned(),
+                link: "https://example.com/track/1".to_owned(),
+                track: Track {
+                    id: Some("1".to_owned()),
+                    title: "Song".to_owned(),
+                    artists: vec!["Artist".to_owned()],
+                    album: "Album".to_owned(),
+                    cover: None,
+                    duration: 200,
+                },
+            })
+        );
+        assert_eq!(
+            read(
+                r#"{"phone":{"unfavorite":{"provider":"tidal","link":"https://example.com/track/1"}}}"#
+            ),
+            Request::Phone(PhoneCommand::Unfavorite {
+                provider: "tidal".to_owned(),
+                link: "https://example.com/track/1".to_owned(),
+            })
+        );
+        assert_eq!(
+            read(r#"{"phone":"favorites"}"#),
+            Request::Phone(PhoneCommand::Favorites)
+        );
     }
 }

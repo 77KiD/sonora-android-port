@@ -191,6 +191,7 @@ toast-tray-unavailable = 沒有可放置圖示的系統匣
 toast-link-copied = 連結已複製
 toast-lyrics-copied = 歌詞已複製
 toast-link-sign-in = 登入 { $name } 以開啟此連結
+toast-favorite-sign-in = 這台電腦尚未登入 { $name }，無法在這裡播放這首歌
 toast-keybind-taken = { $name } 不再使用該快捷鍵
 toast-link-unreadable = 該連結指向的內容 Sonora 無法開啟
 toast-theme-link-unreadable = 該主題連結已損壞，或其中不是主題

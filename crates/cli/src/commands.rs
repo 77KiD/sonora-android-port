@@ -69,6 +69,19 @@ pub enum PhoneCommand {
     History,
     /// Likes the song a link of the current provider points at
     Like(String),
+    /// Takes the song a link of the current provider points at out of the liked songs
+    Unlike(String),
+    /// Keeps a song the phone liked on `provider` among this computer's favorites. For the
+    /// provider signed in here it is liked there as `Like` would, and for another one it is only
+    /// written down, since this computer cannot reach that account now.
+    Favorite {
+        provider: String,
+        link: String,
+        track: crate::wire::Track,
+    },
+    /// Takes a song the phone no longer likes on `provider` out of this computer's favorites,
+    /// unliking it there as `Unlike` would when `provider` is the one signed in here.
+    Unfavorite { provider: String, link: String },
 }
 
 impl Request {
