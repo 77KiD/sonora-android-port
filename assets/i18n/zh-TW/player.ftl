@@ -60,6 +60,7 @@ devices-jam-invite-join = 加入
 player-sessions = 一起聽
 devices-spotify-jams = Spotify Jam
 devices-session-start = 發起一起聽
+devices-phone-push = 推到手機播放
 devices-session-join = 加入一起聽…
 devices-session-join-title = 加入一起聽
 devices-session-join-detail = 輸入好友分享給你的代碼
