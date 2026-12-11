@@ -7592,6 +7592,7 @@ dependencies = [
  "embed",
  "fastrand",
  "futures",
+ "getrandom 0.3.4",
  "gpui",
  "i18n",
  "icons",
