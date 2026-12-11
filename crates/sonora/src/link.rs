@@ -19,12 +19,20 @@ use crate::single::Asked;
 use state::phone::{self, PORT};
 /// What a phone says first, followed by the code.
 const HELLO: &str = "sonora-link 1 ";
-/// What a phone says in place of a command to be told when this computer pushes to it.
+/// What a phone says in place of a command to be told when this computer pushes to it. Words
+/// after it ask to be told of more, see [`Wants`].
 const WAIT: &str = "wait";
-/// What a phone says in place of `wait` to be told as well when the liked songs here change.
-/// A phone that says only `wait` is never sent the word for that, since an older app hangs up
-/// on any line it does not know.
-const WAIT_FAVORITES: &str = "wait favorites";
+/// How long what plays has to hold still before a phone is told it changed, so a skip that
+/// loads a track and starts it reaches the phone as one word.
+const PLAYING_QUIET: Duration = Duration::from_millis(250);
+/// How often a phone that follows what plays is looked after, between other news.
+const PLAYING_POLL: Duration = Duration::from_millis(100);
+/// How far, in seconds, the position may stray from where the clock alone would have put it
+/// before it counts as a jump, such as a seek. Positions are whole seconds, so a step of the
+/// clock alone can stray by one.
+const JUMP: f64 = 2.0;
+/// How long a waiting phone may go without a word before it is sent `ping`.
+const QUIET: Duration = Duration::from_secs(10);
 /// What a phone broadcasts to find a Sonora, and what one answers with ahead of its name.
 const ASK: &[u8] = b"sonora-link?";
 const ANSWER: &str = "sonora-link ";
@@ -181,10 +189,8 @@ fn serve(connection: &TcpStream, code: &str, commands: &UnboundedSender<Asked>) 
     if (&mut reader).take(1 << 16).read_line(&mut line).is_err() {
         return;
     }
-    match line.trim() {
-        WAIT => return wait(connection, false),
-        WAIT_FAVORITES => return wait(connection, true),
-        _ => {}
+    if let Some(wants) = Wants::read(&line) {
+        return wait(connection, wants, commands);
     }
     let reply = match wire::receive::<Request>(&mut line.as_bytes()) {
         Ok(Request::Watch(watch)) => return follow(connection, watch, commands),
@@ -209,28 +215,140 @@ fn serve(connection: &TcpStream, code: &str, commands: &UnboundedSender<Asked>) 
     }
 }
 
-/// Keeps a phone that has the app open told of every push, and of every change to the liked
-/// songs when it asked for `favorites`, with a word in between so a phone that went away is
-/// noticed. What happened before it began to wait is not told.
-fn wait(connection: &TcpStream, favorites: bool) {
+/// What a waiting phone asked to be told of besides a push.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Wants {
+    /// A change to the liked songs here, as the line `favorites`.
+    favorites: bool,
+    /// A change to what plays, as the line `playing`.
+    playing: bool,
+}
+
+impl Wants {
+    /// Reads `wait` and the words after it, in any order. A word it does not know makes the
+    /// line no wait at all, so it is answered as a malformed command and a newer phone learns
+    /// that this Sonora is older. Plain `wait` asks for pushes alone, since an older app hangs
+    /// up on any other line.
+    fn read(line: &str) -> Option<Self> {
+        let mut words = line.split_whitespace();
+        if words.next() != Some(WAIT) {
+            return None;
+        }
+        let mut wants = Self::default();
+        for word in words {
+            match word {
+                "favorites" => wants.favorites = true,
+                "playing" => wants.playing = true,
+                _ => return None,
+            }
+        }
+        Some(wants)
+    }
+}
+
+/// What plays as last seen, and when, to tell a change from the clock running.
+struct Seen {
+    current: Option<wire::Current>,
+    at: Instant,
+}
+
+/// Whether what plays changed in anything but the running of the clock between `before`, seen
+/// `elapsed` earlier, and `now`. The position counts once it strays from where the clock would
+/// have taken it by more than [`JUMP`]: on while it played, still while it did not.
+fn moved(before: Option<&wire::Current>, now: Option<&wire::Current>, elapsed: Duration) -> bool {
+    let (before, now) = match (before, now) {
+        (None, None) => return false,
+        (Some(before), Some(now)) => (before, now),
+        _ => return true,
+    };
+    let unclocked = |current: &wire::Current| wire::Current {
+        position: 0,
+        ..current.clone()
+    };
+    if unclocked(before) != unclocked(now) {
+        return true;
+    }
+    let ran = match before.state {
+        wire::State::Playing => elapsed.as_secs_f64(),
+        _ => 0.,
+    };
+    let expected = before.position as f64 + ran;
+    (now.position as f64 - expected).abs() > JUMP
+}
+
+/// Keeps a phone that has the app open told of every push, and of what else it asked for, with
+/// a word in between so a phone that went away is noticed. What happened before it began to
+/// wait is not told. In one wake-up `push` comes first, then `playing`, then `favorites`.
+fn wait(connection: &TcpStream, wants: Wants, commands: &UnboundedSender<Asked>) {
     let _waiting = phone::Waiting::begin();
+    // What plays is followed as `sonora watch --position` follows it, for as long as the phone
+    // waits: the receiver goes with this function, and the watch with it.
+    let mut playing = match wants.playing {
+        true => {
+            let (sink, replies) = mpsc::unbounded_channel();
+            if commands
+                .send(Asked::Watch(Watch { position: true }, sink))
+                .is_err()
+            {
+                return;
+            }
+            Some(replies)
+        }
+        false => None,
+    };
+    let patience = match wants.playing {
+        true => PLAYING_POLL,
+        false => QUIET,
+    };
     let mut seen = phone::heard();
+    let mut last: Option<Seen> = None;
+    // when what plays last changed, while the phone has not been told yet
+    let mut changed: Option<Instant> = None;
+    let mut spoke = Instant::now();
     loop {
-        let now = phone::wait_past(seen, favorites, Duration::from_secs(10));
+        let now = phone::wait_past(seen, wants.favorites, patience);
+        if let Some(replies) = &mut playing {
+            loop {
+                match replies.try_recv() {
+                    Ok(Reply::Value(wire::Value::Current(current))) => {
+                        let at = Instant::now();
+                        // the first answer is what plays as the phone began to wait
+                        if let Some(before) = &last
+                            && moved(before.current.as_ref(), current.as_ref(), at - before.at)
+                        {
+                            changed = Some(at);
+                        }
+                        last = Some(Seen { current, at });
+                    }
+                    Ok(_) => {}
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => return,
+                }
+            }
+        }
         let mut words = String::new();
         if now.pushes > seen.pushes {
             words.push_str("push\n");
         }
-        if favorites && now.favorites > seen.favorites {
+        if changed.is_some_and(|at| at.elapsed() >= PLAYING_QUIET) {
+            changed = None;
+            words.push_str("playing\n");
+        }
+        if wants.favorites && now.favorites > seen.favorites {
             words.push_str("favorites\n");
         }
-        if words.is_empty() {
+        // without `playing` every wake-up that brought nothing is the quiet running out
+        if words.is_empty() && (!wants.playing || spoke.elapsed() >= QUIET) {
             words.push_str("ping\n");
         }
         seen = now;
+        if words.is_empty() {
+            continue;
+        }
         if (&*connection).write_all(words.as_bytes()).is_err() {
             return;
         }
+        spoke = Instant::now();
     }
 }
 
@@ -243,5 +361,122 @@ fn follow(connection: &TcpStream, watch: Watch, commands: &UnboundedSender<Asked
         if wire::send(&mut &*connection, &reply).is_err() {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wait_line_names_what_the_phone_wants() {
+        assert_eq!(Wants::read("wait\n"), Some(Wants::default()));
+        assert_eq!(
+            Wants::read("wait favorites"),
+            Some(Wants {
+                favorites: true,
+                playing: false
+            })
+        );
+        let both = Some(Wants {
+            favorites: true,
+            playing: true,
+        });
+        assert_eq!(Wants::read("wait favorites playing\r\n"), both);
+        assert_eq!(Wants::read("wait playing favorites"), both);
+        assert_eq!(
+            Wants::read("wait playing"),
+            Some(Wants {
+                favorites: false,
+                playing: true
+            })
+        );
+    }
+
+    #[test]
+    fn a_line_with_an_unknown_word_is_no_wait() {
+        assert_eq!(Wants::read("wait favorites lyrics"), None);
+        assert_eq!(Wants::read("waiting"), None);
+        assert_eq!(Wants::read("favorites"), None);
+        assert_eq!(Wants::read(r#"{"v":2,"body":{"phone":"favorites"}}"#), None);
+        assert_eq!(Wants::read(""), None);
+    }
+
+    fn current(state: wire::State, position: u64) -> wire::Current {
+        wire::Current {
+            state,
+            track: wire::Track {
+                id: Some("1".to_owned()),
+                title: "song".to_owned(),
+                artists: vec!["artist".to_owned()],
+                album: "album".to_owned(),
+                cover: None,
+                duration: 300,
+            },
+            position,
+            volume: 50,
+            shuffle: false,
+            repeat: cli::commands::Repeat::Off,
+            provider: Some("tidal".to_owned()),
+            liked: false,
+            origin: None,
+        }
+    }
+
+    #[test]
+    fn the_clock_running_is_no_change() {
+        let second = Duration::from_secs(1);
+        let playing = |at| current(wire::State::Playing, at);
+        assert!(!moved(Some(&playing(10)), Some(&playing(11)), second));
+        assert!(!moved(Some(&playing(10)), Some(&playing(10)), second));
+        assert!(!moved(
+            Some(&playing(10)),
+            Some(&playing(15)),
+            Duration::from_secs(5)
+        ));
+        let paused = current(wire::State::Paused, 10);
+        assert!(!moved(
+            Some(&paused),
+            Some(&paused),
+            Duration::from_secs(30)
+        ));
+        assert!(!moved(None, None, second));
+    }
+
+    #[test]
+    fn a_seek_or_a_restart_is_a_change() {
+        let second = Duration::from_secs(1);
+        let playing = |at| current(wire::State::Playing, at);
+        assert!(moved(Some(&playing(10)), Some(&playing(60)), second));
+        assert!(moved(Some(&playing(100)), Some(&playing(0)), second));
+        let paused = |at| current(wire::State::Paused, at);
+        assert!(moved(Some(&paused(10)), Some(&paused(40)), second));
+    }
+
+    #[test]
+    fn anything_else_that_differs_is_a_change() {
+        let second = Duration::from_secs(1);
+        let before = current(wire::State::Playing, 10);
+        let after = |change: fn(&mut wire::Current)| {
+            let mut now = current(wire::State::Playing, 11);
+            change(&mut now);
+            moved(Some(&before), Some(&now), second)
+        };
+        assert!(after(|now| now.state = wire::State::Paused));
+        assert!(after(|now| now.track.id = Some("2".to_owned())));
+        assert!(after(|now| now.liked = true));
+        assert!(after(|now| now.shuffle = true));
+        assert!(after(|now| now.repeat = cli::commands::Repeat::All));
+        assert!(after(|now| now.volume = 70));
+        assert!(after(|now| now.provider = None));
+        assert!(after(|now| {
+            now.origin = Some(wire::Origin {
+                kind: wire::OriginKind::Liked,
+                id: String::new(),
+                name: None,
+            })
+        }));
+        assert!(moved(Some(&before), None, second));
+        assert!(moved(None, Some(&before), second));
     }
 }
