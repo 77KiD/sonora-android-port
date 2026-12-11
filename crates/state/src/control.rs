@@ -199,7 +199,7 @@ impl Control {
             Request::Playback(PlaybackCommand::Here) => {
                 let devices = Sonora::global(cx).devices.clone();
                 if devices.read(cx).steered().is_some() {
-                    devices.update(cx, |devices, cx| devices.take_back(cx));
+                    devices.update(cx, |devices, cx| devices.take_over(cx));
                     Reply::Done
                 } else {
                     Reply::Failed(Failure::NoCurrentTrack)

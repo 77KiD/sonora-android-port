@@ -21,6 +21,9 @@ use crate::{
 /// How many upcoming tracks Connect reports, few enough not to overload Spotify's web player.
 pub(crate) const UPCOMING: usize = 80;
 /// How many played tracks Connect reports. The local queue keeps a longer history of its own.
+/// How long after taking a paused device's song a report of that device playing is the echo of
+/// the engine here starting.
+const TAKE_GRACE: Duration = Duration::from_secs(15);
 const PREVIOUS: usize = 10;
 /// How far the clock may stray from the last report before a position report is passed on,
 /// the slack `Snapshot::change` allows.
@@ -211,6 +214,9 @@ pub struct Devices {
     /// Whether this app took playback, which only the listener pressing play does. A track
     /// restored paused at launch must not pull playback off another device.
     claimed: bool,
+    /// When this app last took a paused device's song to play it here. The network goes on
+    /// naming that device, now as playing, until it names the engine here.
+    took: Option<Instant>,
     sent: Option<Arc<Snapshot>>,
     events: Option<Task<()>>,
     /// The handoff to another device under way, if any.
@@ -293,6 +299,7 @@ impl Devices {
             people: HashMap::new(),
             unreadable: HashSet::new(),
             claimed: false,
+            took: None,
             sent: None,
             events: None,
             connecting: None,
@@ -608,6 +615,40 @@ impl Devices {
         };
         if remote.state.playing {
             self.control(&remote.device.id, Command::Pause);
+        }
+        self.start(
+            Start {
+                state: remote.state,
+                preserve_queue: true,
+                restart: true,
+            },
+            cx,
+        );
+    }
+
+    /// Brings what the other device has into this app and plays it, even when that device has
+    /// just paused: a phone handing its song over pauses itself before it asks.
+    pub fn take_over(&mut self, cx: &mut Context<Self>) {
+        let Some(mut remote) = self.steered() else {
+            return;
+        };
+        // Spotify sends what Soloist is asked to play to the device that has playback, so Soloist
+        // is made that device, and takes the song over as the transfer hands it on
+        if self.mode == Mode::Observe
+            && let (Some(link), Some(id)) = (self.link.clone(), soloist::device_id())
+        {
+            self.took = Some(Instant::now());
+            link.send(Request::Transfer(id));
+            return;
+        }
+        if remote.state.playing {
+            self.control(&remote.device.id, Command::Pause);
+        } else {
+            self.took = Some(Instant::now());
+            let state = Arc::make_mut(&mut remote.state);
+            // paused, so the place it reported is where it stays
+            state.stamp = None;
+            state.playing = true;
         }
         self.start(
             Start {
@@ -1311,7 +1352,10 @@ impl Devices {
         // playback taken for a local file, or for Soloist while observing, is never reported, so
         // the network never releases it, and another device starting to play is what takes it
         // back
+        // the report that follows a song taken from a paused device still names that device
+        let echo = !switched && self.took.is_some_and(|took| took.elapsed() < TAKE_GRACE);
         if (started || switched)
+            && !echo
             && self.claimed
             && (self.mode == Mode::Observe || self.playback.read(cx).local_active())
         {
@@ -1498,7 +1542,21 @@ impl Devices {
             Command::Shuffle(on) => self.queue.update(cx, |queue, cx| queue.set_shuffle(on, cx)),
             Command::Repeat(mode) => self.here(cx, |playback, cx| playback.set_repeat(mode, cx)),
             Command::Enqueue { id, added_by } => self.enqueue(id, added_by, cx),
-            Command::Start(start) => self.start(start, cx),
+            Command::Start(mut start) => {
+                // the song this app just took from a device that had paused to hand it over
+                // arrives paused, and is to play
+                if self
+                    .took
+                    .take()
+                    .is_some_and(|took| took.elapsed() < TAKE_GRACE)
+                    && !start.state.playing
+                {
+                    let state = Arc::make_mut(&mut start.state);
+                    state.stamp = None;
+                    state.playing = true;
+                }
+                self.start(start, cx)
+            }
             Command::SetQueue { upcoming } => self.set_queue(upcoming, cx),
             Command::Released => {
                 // another device took over, so this one stops without calling playback back
