@@ -7,6 +7,7 @@
 
 mod sealed;
 
+use std::collections::BTreeMap;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
 use std::process::ExitCode;
@@ -47,6 +48,115 @@ const PATIENCE: Duration = Duration::from_secs(5);
 /// This many wrong codes in a row shut the door for a while, so the code cannot be guessed.
 const TRIES: u32 = 5;
 const SHUT: Duration = Duration::from_secs(60);
+
+/// What a waiting phone says of itself, as a word of its `wait` line: an id of its own and its
+/// name in base64, so the other phones can be shown it and hand it a song.
+const AS: &str = "as=";
+/// What a phone asks to be told which other phones wait here.
+const PHONES: &str = "phones";
+/// What a phone says to hand another one what it plays: the other's id, then the song and its
+/// queue as the phones read them, in base64. This Sonora only carries it.
+const HAND: &str = "hand ";
+/// How many hands wait for one phone at most, and how long one may be.
+const HANDS: usize = 4;
+const HAND_LENGTH: usize = 1 << 16;
+
+/// A phone that waits under a name.
+struct Named {
+    name: String,
+    /// How many connections wait under this id: the app reconnects before the old one is gone.
+    waits: usize,
+    /// What other phones handed it and it has not been sent yet.
+    handed: Vec<String>,
+}
+
+static NAMED: Mutex<BTreeMap<String, Named>> = Mutex::new(BTreeMap::new());
+
+fn named() -> std::sync::MutexGuard<'static, BTreeMap<String, Named>> {
+    NAMED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Whether `text` is made of the letters base64 and an id are made of, and is not too long.
+fn plain(text: &str, most: usize) -> bool {
+    !text.is_empty()
+        && text.len() <= most
+        && text.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'+' | b'/' | b'=')
+        })
+}
+
+/// The id and name a `wait` line gives the phone, when it gives them.
+fn who(line: &str) -> Option<(String, String)> {
+    let word = line
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix(AS))?;
+    let (id, name) = word.split_once(':')?;
+    (plain(id, 40) && plain(name, 160)).then(|| (id.to_owned(), name.to_owned()))
+}
+
+/// A phone listed among those that wait, for as long as this lives.
+struct Listed(String);
+
+impl Listed {
+    fn begin(id: &str, name: &str) -> Self {
+        let mut all = named();
+        let phone = all.entry(id.to_owned()).or_insert_with(|| Named {
+            name: String::new(),
+            waits: 0,
+            handed: Vec::new(),
+        });
+        name.clone_into(&mut phone.name);
+        phone.waits += 1;
+        Self(id.to_owned())
+    }
+
+    /// What was handed to this phone since it was last asked.
+    fn handed(&self) -> Vec<String> {
+        named()
+            .get_mut(&self.0)
+            .map(|phone| std::mem::take(&mut phone.handed))
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for Listed {
+    fn drop(&mut self) {
+        let mut all = named();
+        if let Some(phone) = all.get_mut(&self.0) {
+            phone.waits = phone.waits.saturating_sub(1);
+            if phone.waits == 0 {
+                all.remove(&self.0);
+            }
+        }
+    }
+}
+
+/// Answers what one phone asks about the others: which wait here, or to hand one a song.
+/// `None` when the line is neither, so it is read as a command.
+fn relay(line: &str) -> Option<String> {
+    let line = line.trim();
+    if line == PHONES {
+        let mut answer = PHONES.to_owned();
+        for (id, phone) in named().iter() {
+            answer.push_str(&format!(" {id}:{}", phone.name));
+        }
+        return Some(answer);
+    }
+    let (id, hand) = line.strip_prefix(HAND)?.split_once(' ')?;
+    if !plain(id, 40) || !plain(hand, HAND_LENGTH) {
+        return Some("absent".to_owned());
+    }
+    let mut all = named();
+    Some(match all.get_mut(id) {
+        Some(phone) if phone.handed.len() < HANDS => {
+            phone.handed.push(hand.to_owned());
+            "handed".to_owned()
+        }
+        _ => "absent".to_owned(),
+    })
+}
 
 struct Door {
     wrong: u32,
@@ -215,7 +325,12 @@ fn serve(connection: &TcpStream, verifier: &[u8], made: u64, commands: &Unbounde
         return;
     };
     if let Some(wants) = Wants::read(&line) {
-        return wait(connection, sealed, wants, made, commands);
+        let listed = who(&line).map(|(id, name)| Listed::begin(&id, &name));
+        return wait(connection, sealed, wants, listed.as_ref(), made, commands);
+    }
+    if let Some(answer) = relay(&line) {
+        say(connection, &mut sealed, &answer);
+        return;
     }
     let reply = match wire::receive::<Request>(&mut line.as_bytes()) {
         Ok(Request::Watch(watch)) => return follow(connection, sealed, watch, made, commands),
@@ -286,6 +401,8 @@ impl Wants {
             match word {
                 "favorites" => wants.favorites = true,
                 "playing" => wants.playing = true,
+                // who the phone is, see [`who`]
+                word if word.starts_with(AS) && who(line).is_some() => {}
                 _ => return None,
             }
         }
@@ -330,6 +447,7 @@ fn wait(
     connection: &TcpStream,
     mut sealed: Sealed,
     wants: Wants,
+    listed: Option<&Listed>,
     made: u64,
     commands: &UnboundedSender<Asked>,
 ) {
@@ -399,11 +517,18 @@ fn wait(
             words.push("ping");
         }
         seen = now;
-        if words.is_empty() {
+        // what other phones handed this one is passed on as it is
+        let handed = listed.map(Listed::handed).unwrap_or_default();
+        if words.is_empty() && handed.is_empty() {
             continue;
         }
         for word in words {
             if !say(connection, &mut sealed, word) {
+                return;
+            }
+        }
+        for hand in handed {
+            if !say(connection, &mut sealed, &format!("take {hand}")) {
                 return;
             }
         }
@@ -455,6 +580,53 @@ mod tests {
                 favorites: false,
                 playing: true
             })
+        );
+    }
+
+    #[test]
+    fn a_phone_that_names_itself_is_listed_and_handed_to() {
+        let both = Some(Wants {
+            favorites: true,
+            playing: true,
+        });
+        let line = "wait favorites playing as=test-phone-1:UGl4ZWw";
+        assert_eq!(Wants::read(line), both);
+        assert_eq!(
+            who(line),
+            Some(("test-phone-1".to_owned(), "UGl4ZWw".to_owned()))
+        );
+        assert_eq!(who("wait favorites playing"), None);
+        // a name that is not base64 makes the line no wait, as any unknown word does
+        assert_eq!(Wants::read("wait as=id:na me"), None);
+        assert_eq!(Wants::read("wait as=id"), None);
+
+        assert_eq!(relay("{\"v\":2}"), None);
+        assert_eq!(
+            relay("hand test-phone-1 c29uZw=="),
+            Some("absent".to_owned())
+        );
+        let (id, name) = who(line).unwrap();
+        let listed = Listed::begin(&id, &name);
+        let again = Listed::begin(&id, &name);
+        assert!(relay("phones").unwrap().contains(" test-phone-1:UGl4ZWw"));
+        assert_eq!(
+            relay("hand test-phone-1 c29uZw=="),
+            Some("handed".to_owned())
+        );
+        assert_eq!(
+            relay("hand test-phone-1 not base64!"),
+            Some("absent".to_owned())
+        );
+        assert_eq!(listed.handed(), vec!["c29uZw==".to_owned()]);
+        assert!(listed.handed().is_empty());
+        // the app reconnects before the old connection is gone: one of two still waits
+        drop(again);
+        assert!(relay("phones").unwrap().contains("test-phone-1"));
+        drop(listed);
+        assert!(!relay("phones").unwrap().contains("test-phone-1"));
+        assert_eq!(
+            relay("hand test-phone-1 c29uZw=="),
+            Some("absent".to_owned())
         );
     }
 

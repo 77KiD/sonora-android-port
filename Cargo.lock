@@ -7355,6 +7355,7 @@ version = "0.55.1"
 dependencies = [
  "anyhow",
  "apple",
+ "base64 0.23.1",
  "block2 0.6.2",
  "bytes",
  "cli",
@@ -7377,6 +7378,7 @@ dependencies = [
  "log",
  "lyric-sources",
  "music",
+ "num-bigint 0.5.1",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
@@ -7384,6 +7386,7 @@ dependencies = [
  "raw-window-handle",
  "reqwest 0.13.5",
  "resvg",
+ "ring",
  "router",
  "rustls",
  "sha2",
