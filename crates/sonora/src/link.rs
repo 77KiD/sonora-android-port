@@ -7,7 +7,6 @@
 
 mod sealed;
 
-use std::collections::BTreeMap;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
 use std::process::ExitCode;
@@ -23,7 +22,7 @@ use tokio::sync::oneshot;
 use crate::single::Asked;
 use sealed::Sealed;
 
-use state::phone::{self, PORT};
+use state::phone::{self, Listed, PORT};
 /// What a phone says first, followed by its half of the proof that it holds the code.
 const HELLO: &str = "sonora-link 2 ";
 /// What a phone says in place of a command to be told when this computer pushes to it. Words
@@ -57,26 +56,8 @@ const PHONES: &str = "phones";
 /// What a phone says to hand another one what it plays: the other's id, then the song and its
 /// queue as the phones read them, in base64. This Sonora only carries it.
 const HAND: &str = "hand ";
-/// How many hands wait for one phone at most, and how long one may be.
-const HANDS: usize = 4;
+/// How long what one phone hands another may be.
 const HAND_LENGTH: usize = 1 << 16;
-
-/// A phone that waits under a name.
-struct Named {
-    name: String,
-    /// How many connections wait under this id: the app reconnects before the old one is gone.
-    waits: usize,
-    /// What other phones handed it and it has not been sent yet.
-    handed: Vec<String>,
-}
-
-static NAMED: Mutex<BTreeMap<String, Named>> = Mutex::new(BTreeMap::new());
-
-fn named() -> std::sync::MutexGuard<'static, BTreeMap<String, Named>> {
-    NAMED
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
 
 /// Whether `text` is made of the letters base64 and an id are made of, and is not too long.
 fn plain(text: &str, most: usize) -> bool {
@@ -96,51 +77,14 @@ fn who(line: &str) -> Option<(String, String)> {
     (plain(id, 40) && plain(name, 160)).then(|| (id.to_owned(), name.to_owned()))
 }
 
-/// A phone listed among those that wait, for as long as this lives.
-struct Listed(String);
-
-impl Listed {
-    fn begin(id: &str, name: &str) -> Self {
-        let mut all = named();
-        let phone = all.entry(id.to_owned()).or_insert_with(|| Named {
-            name: String::new(),
-            waits: 0,
-            handed: Vec::new(),
-        });
-        name.clone_into(&mut phone.name);
-        phone.waits += 1;
-        Self(id.to_owned())
-    }
-
-    /// What was handed to this phone since it was last asked.
-    fn handed(&self) -> Vec<String> {
-        named()
-            .get_mut(&self.0)
-            .map(|phone| std::mem::take(&mut phone.handed))
-            .unwrap_or_default()
-    }
-}
-
-impl Drop for Listed {
-    fn drop(&mut self) {
-        let mut all = named();
-        if let Some(phone) = all.get_mut(&self.0) {
-            phone.waits = phone.waits.saturating_sub(1);
-            if phone.waits == 0 {
-                all.remove(&self.0);
-            }
-        }
-    }
-}
-
 /// Answers what one phone asks about the others: which wait here, or to hand one a song.
 /// `None` when the line is neither, so it is read as a command.
 fn relay(line: &str) -> Option<String> {
     let line = line.trim();
     if line == PHONES {
         let mut answer = PHONES.to_owned();
-        for (id, phone) in named().iter() {
-            answer.push_str(&format!(" {id}:{}", phone.name));
+        for (id, name) in phone::listed() {
+            answer.push_str(&format!(" {id}:{name}"));
         }
         return Some(answer);
     }
@@ -148,13 +92,9 @@ fn relay(line: &str) -> Option<String> {
     if !plain(id, 40) || !plain(hand, HAND_LENGTH) {
         return Some("absent".to_owned());
     }
-    let mut all = named();
-    Some(match all.get_mut(id) {
-        Some(phone) if phone.handed.len() < HANDS => {
-            phone.handed.push(hand.to_owned());
-            "handed".to_owned()
-        }
-        _ => "absent".to_owned(),
+    Some(match phone::hand(id, hand) {
+        true => "handed".to_owned(),
+        false => "absent".to_owned(),
     })
 }
 
@@ -502,7 +442,9 @@ fn wait(
             }
         }
         let mut words = Vec::new();
-        if now.pushes > seen.pushes {
+        // asked of every phone, or of this one alone
+        let pushed = listed.is_some_and(Listed::pushed);
+        if now.pushes > seen.pushes || pushed {
             words.push("push");
         }
         if changed.is_some_and(|at| at.elapsed() >= PLAYING_QUIET) {

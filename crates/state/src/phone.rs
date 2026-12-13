@@ -6,6 +6,7 @@
 //! code cannot be read back short of trying every code. Whoever reads the folder can so not
 //! pair a phone of their own with what they find there.
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -168,11 +169,15 @@ pub struct News {
     pub pushes: u64,
     /// How many times the liked songs of the provider signed in here have changed.
     pub favorites: u64,
+    /// How many times one phone alone was given something, see [`Listed`]: every waiting
+    /// phone looks whether it was the one.
+    pub nudges: u64,
 }
 
 static NEWS: Mutex<News> = Mutex::new(News {
     pushes: 0,
     favorites: 0,
+    nudges: 0,
 });
 static ARRIVED: Condvar = Condvar::new();
 /// The phones that wait for such a push right now: the app is open in front on them.
@@ -215,6 +220,145 @@ pub fn favorites_changed() {
     ARRIVED.notify_all();
 }
 
+/// A phone that says who it is as it waits: the id it made for itself and its name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Named {
+    pub id: String,
+    pub name: String,
+}
+
+/// How many hands wait for one phone at most.
+const HANDS: usize = 4;
+
+struct Entry {
+    /// The name as the phone sent it, in base64, which is how the other phones are told it.
+    letters: String,
+    /// How many connections wait under this id: the app reconnects before the old one is gone.
+    waits: usize,
+    /// What other phones handed it and it has not been sent yet.
+    handed: Vec<String>,
+    /// Whether this computer asked this phone alone to go on with what plays here.
+    pushed: bool,
+}
+
+static NAMED: Mutex<BTreeMap<String, Entry>> = Mutex::new(BTreeMap::new());
+
+fn nudge() {
+    news().nudges += 1;
+    ARRIVED.notify_all();
+}
+
+/// A phone listed among those that wait under a name, for as long as this lives.
+pub struct Listed(String);
+
+impl Listed {
+    pub fn begin(id: &str, letters: &str) -> Self {
+        let mut all = locked(&NAMED);
+        let phone = all.entry(id.to_owned()).or_insert_with(|| Entry {
+            letters: String::new(),
+            waits: 0,
+            handed: Vec::new(),
+            pushed: false,
+        });
+        letters.clone_into(&mut phone.letters);
+        phone.waits += 1;
+        Self(id.to_owned())
+    }
+
+    /// What was handed to this phone since it was last asked.
+    pub fn handed(&self) -> Vec<String> {
+        locked(&NAMED)
+            .get_mut(&self.0)
+            .map(|phone| std::mem::take(&mut phone.handed))
+            .unwrap_or_default()
+    }
+
+    /// Whether this phone alone was asked to go on with what plays here since it was last
+    /// asked.
+    pub fn pushed(&self) -> bool {
+        locked(&NAMED)
+            .get_mut(&self.0)
+            .is_some_and(|phone| std::mem::take(&mut phone.pushed))
+    }
+}
+
+impl Drop for Listed {
+    fn drop(&mut self) {
+        let mut all = locked(&NAMED);
+        if let Some(phone) = all.get_mut(&self.0) {
+            phone.waits = phone.waits.saturating_sub(1);
+            if phone.waits == 0 {
+                all.remove(&self.0);
+            }
+        }
+    }
+}
+
+/// The phones that wait under a name, each as its id and its name in base64, as the phones
+/// are told of one another.
+pub fn listed() -> Vec<(String, String)> {
+    locked(&NAMED)
+        .iter()
+        .map(|(id, phone)| (id.clone(), phone.letters.clone()))
+        .collect()
+}
+
+/// The phones that wait under a name, to show them here. A name that cannot be read is shown
+/// as the id.
+pub fn named() -> Vec<Named> {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    listed()
+        .into_iter()
+        .map(|(id, letters)| {
+            let name = URL_SAFE_NO_PAD
+                .decode(letters.trim_end_matches('='))
+                .ok()
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .map(|name| name.trim().to_owned())
+                .filter(|name| !name.is_empty() && !name.chars().any(char::is_control))
+                .unwrap_or_else(|| id.clone());
+            Named { id, name }
+        })
+        .collect()
+}
+
+/// Whether a phone waits that did not say who it is: an app from before phones did.
+pub fn unnamed() -> bool {
+    let named: usize = locked(&NAMED).values().map(|phone| phone.waits).sum();
+    WAITING.load(Ordering::SeqCst) > named
+}
+
+/// Hands the phone `id` what another phone gave for it. `false` when it does not wait.
+pub fn hand(id: &str, hand: &str) -> bool {
+    let taken = match locked(&NAMED).get_mut(id) {
+        Some(phone) if phone.handed.len() < HANDS => {
+            phone.handed.push(hand.to_owned());
+            true
+        }
+        _ => false,
+    };
+    if taken {
+        nudge();
+    }
+    taken
+}
+
+/// Asks the phone `id` alone to go on with what plays here. `false` when it does not wait.
+pub fn push_to(id: &str) -> bool {
+    let waits = match locked(&NAMED).get_mut(id) {
+        Some(phone) => {
+            phone.pushed = true;
+            true
+        }
+        None => false,
+    };
+    if waits {
+        nudge();
+    }
+    waits
+}
+
 /// The news so far, for a phone to wait past.
 pub fn heard() -> News {
     *news()
@@ -225,7 +369,9 @@ pub fn heard() -> News {
 pub fn wait_past(seen: News, favorites: bool, patience: Duration) -> News {
     let (now, _) = ARRIVED
         .wait_timeout_while(news(), patience, |now| {
-            now.pushes <= seen.pushes && (!favorites || now.favorites <= seen.favorites)
+            now.pushes <= seen.pushes
+                && now.nudges <= seen.nudges
+                && (!favorites || now.favorites <= seen.favorites)
         })
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     *now

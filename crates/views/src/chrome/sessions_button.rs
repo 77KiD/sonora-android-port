@@ -279,15 +279,36 @@ impl Render for SessionsButton {
         // with a phone paired, what plays here can be sent on to it
         if state::phone::paired() {
             items.push(MenuItem::separator("phone-separator"));
-            items.push(
-                MenuItem::new("phone-push", t!("devices-phone-push"))
+            // each phone that has Sonora open and says who it is has a row of its own, so with
+            // several of them the song goes to the one picked and not to all
+            let phones = state::phone::named();
+            for phone in &phones {
+                let id = phone.id.clone();
+                items.push(
+                    MenuItem::new(
+                        SharedString::from(format!("phone-push-{}", phone.id)),
+                        t!("devices-phone-push-to", name = phone.name.as_str()),
+                    )
                     .icon("icons/smartphone.svg")
-                    .on_click(|_, _, cx| {
-                        if !state::phone::push() {
+                    .on_click(move |_, _, cx| {
+                        if !state::phone::push_to(&id) {
                             Toasts::post(Toast::new(Outcome::Warning, "toast-phone-away"), cx);
                         }
                     }),
-            );
+                );
+            }
+            // a phone app from before phones named themselves is reached with them all
+            if phones.is_empty() || state::phone::unnamed() {
+                items.push(
+                    MenuItem::new("phone-push", t!("devices-phone-push"))
+                        .icon("icons/smartphone.svg")
+                        .on_click(|_, _, cx| {
+                            if !state::phone::push() {
+                                Toasts::post(Toast::new(Outcome::Warning, "toast-phone-away"), cx);
+                            }
+                        }),
+                );
+            }
         }
         // an accent dot over the icon says a session or a Jam is under way, or that playback is on
         // another device

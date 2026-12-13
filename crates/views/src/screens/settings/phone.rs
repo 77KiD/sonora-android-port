@@ -14,6 +14,7 @@ impl SettingsView {
         let mut slots = vec![Slot::PhoneCode];
         if phone::paired() {
             slots.push(Slot::PhoneAddress);
+            slots.push(Slot::PhoneConnected);
         }
         vec![Group::new("settings-group-phone").rows(slots)]
     }
@@ -71,6 +72,28 @@ impl SettingsView {
         Row::new(t!("settings-phone-code"), control)
             .detail(t!("settings-phone-code-detail"))
             .into_any_element()
+    }
+
+    /// The phones that have the app open and are connected right now, by the names they gave,
+    /// as they stood when the settings were drawn.
+    pub(super) fn phone_connected_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let mut names: Vec<String> = phone::named().into_iter().map(|phone| phone.name).collect();
+        if phone::unnamed() {
+            names.push(t!("settings-phone-connected-unnamed").to_string());
+        }
+        let connected = match names.is_empty() {
+            true => t!("settings-phone-connected-none"),
+            false => SharedString::from(names.join(", ")),
+        };
+        Row::new(
+            t!("settings-phone-connected"),
+            Label::new(connected)
+                .spoken("phone-connected")
+                .text_color(theme.muted_foreground),
+        )
+        .detail(t!("settings-phone-connected-detail"))
+        .into_any_element()
     }
 
     /// Where the phone finds this computer: its address on the local network and the port.

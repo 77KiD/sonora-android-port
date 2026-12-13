@@ -163,6 +163,8 @@ enum Slot {
     PhoneCode,
     /// The address the phone app finds this computer at.
     PhoneAddress,
+    /// The phones that have the app open and are connected right now.
+    PhoneConnected,
     /// The Discord status drawn as Discord shows it, changed by clicking its parts.
     Discord,
     /// The status's choices the card cannot show, as chips under it.
@@ -1329,6 +1331,10 @@ impl SettingsView {
                 t!("settings-phone-address"),
                 t!("settings-phone-address-detail"),
             ),
+            Slot::PhoneConnected => (
+                t!("settings-phone-connected"),
+                t!("settings-phone-connected-detail"),
+            ),
             Slot::Discord => (
                 t!("settings-discord"),
                 [
@@ -1483,6 +1489,7 @@ impl SettingsView {
             Slot::SessionsServer => self.sessions_server_row(cx),
             Slot::PhoneCode => self.phone_code_row(cx),
             Slot::PhoneAddress => self.phone_address_row(cx),
+            Slot::PhoneConnected => self.phone_connected_row(cx),
             Slot::Discord => self.discord_card(window, cx),
             Slot::DiscordOptions => self.discord_options(cx),
             Slot::DiscordCoverOfficial => self.discord_cover_official_row(cx),
