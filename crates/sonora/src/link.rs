@@ -1,6 +1,10 @@
 //! Lets the listener's phone reach this Sonora over the local network. It speaks the same
 //! one-line commands the command line sends, behind a code only the two of them know, and
-//! stays shut until `sonora link` has made that code.
+//! stays shut until `sonora link` has made that code. The code is never sent: a connection
+//! opens with the two proving to one another that they hold it, and every line after that is
+//! sealed, see [`sealed`].
+
+mod sealed;
 
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
@@ -15,10 +19,11 @@ use tokio::sync::mpsc::{self, UnboundedSender};
 use tokio::sync::oneshot;
 
 use crate::single::Asked;
+use sealed::Sealed;
 
 use state::phone::{self, PORT};
-/// What a phone says first, followed by the code.
-const HELLO: &str = "sonora-link 1 ";
+/// What a phone says first, followed by its half of the proof that it holds the code.
+const HELLO: &str = "sonora-link 2 ";
 /// What a phone says in place of a command to be told when this computer pushes to it. Words
 /// after it ask to be told of more, see [`Wants`].
 const WAIT: &str = "wait";
@@ -152,48 +157,53 @@ fn judged(right: bool) {
     }
 }
 
-/// Compares without stopping at the first difference, so timing tells nothing of the code.
-fn same(offered: &[u8], code: &[u8]) -> bool {
-    offered.len() == code.len()
-        && offered
-            .iter()
-            .zip(code)
-            .fold(0u8, |differing, (a, b)| differing | (a ^ b))
-            == 0
-}
-
-/// Answers one phone: its code first, then one command as the instance socket takes it.
+/// Answers one phone: the greeting first, then one command as the instance socket takes it.
 fn serve(connection: &TcpStream, code: &str, commands: &UnboundedSender<Asked>) {
     connection.set_read_timeout(Some(PATIENCE)).ok();
     connection.set_nodelay(true).ok();
     let mut reader = BufReader::new(connection);
     let mut hello = String::new();
-    if (&mut reader).take(256).read_line(&mut hello).is_err() {
+    if (&mut reader).take(512).read_line(&mut hello).is_err() {
         return;
     }
     if shut() {
         (&*connection).write_all(b"locked\n").ok();
         return;
     }
-    let offered = hello.trim().strip_prefix(HELLO).unwrap_or_default();
-    let right = same(offered.as_bytes(), code.as_bytes());
-    judged(right);
-    if !right {
-        thread::sleep(Duration::from_secs(1));
-        (&*connection).write_all(b"refused\n").ok();
+    // A phone app from before the sealed connection sends the code itself. It is told that
+    // this Sonora speaks otherwise, which it shows as a version that does not fit.
+    let Some(offered) = hello.trim().strip_prefix(HELLO) else {
+        (&*connection).write_all(b"version\n").ok();
+        return;
+    };
+    let Some((answer, mut sealed)) = sealed::greet(code, offered) else {
+        return;
+    };
+    if (&*connection)
+        .write_all(format!("{answer}\n").as_bytes())
+        .is_err()
+    {
         return;
     }
     // The command is read as a line first: a phone that only waits to be pushed to says so in
-    // a word and keeps the connection.
+    // a word and keeps the connection. A line that does not open was sealed with another code.
     let mut line = String::new();
-    if (&mut reader).take(1 << 16).read_line(&mut line).is_err() {
-        return;
+    match (&mut reader).take(1 << 17).read_line(&mut line) {
+        Ok(read) if read > 0 => {}
+        _ => return,
     }
+    let opened = sealed.open(&line);
+    judged(opened.is_some());
+    let Some(line) = opened else {
+        thread::sleep(Duration::from_secs(1));
+        (&*connection).write_all(b"refused\n").ok();
+        return;
+    };
     if let Some(wants) = Wants::read(&line) {
-        return wait(connection, wants, commands);
+        return wait(connection, sealed, wants, commands);
     }
     let reply = match wire::receive::<Request>(&mut line.as_bytes()) {
-        Ok(Request::Watch(watch)) => return follow(connection, watch, commands),
+        Ok(Request::Watch(watch)) => return follow(connection, sealed, watch, commands),
         Ok(request) => {
             let (reply, answered) = oneshot::channel();
             if commands.send(Asked::Once(request, reply)).is_err() {
@@ -210,8 +220,30 @@ fn serve(connection: &TcpStream, code: &str, commands: &UnboundedSender<Asked>) 
             Reply::Failed(Failure::Malformed)
         }
     };
-    if let Err(error) = wire::send(&mut &*connection, &reply) {
-        log::debug!("link: cannot answer a phone: {error}");
+    if !answer_with(connection, &mut sealed, &reply) {
+        log::debug!("link: cannot answer a phone");
+    }
+}
+
+/// Sends a phone one line, sealed. `false` when it could not be sent.
+fn say(connection: &TcpStream, sealed: &mut Sealed, line: &str) -> bool {
+    let Some(line) = sealed.seal(line) else {
+        return false;
+    };
+    (&*connection)
+        .write_all(format!("{line}\n").as_bytes())
+        .is_ok()
+}
+
+/// Sends a phone a reply as the command line would read it, sealed.
+fn answer_with(connection: &TcpStream, sealed: &mut Sealed, reply: &Reply) -> bool {
+    let mut line = Vec::new();
+    if wire::send(&mut line, reply).is_err() {
+        return false;
+    }
+    match std::str::from_utf8(&line) {
+        Ok(line) => say(connection, sealed, line.trim_end()),
+        Err(_) => false,
     }
 }
 
@@ -279,7 +311,12 @@ fn moved(before: Option<&wire::Current>, now: Option<&wire::Current>, elapsed: D
 /// Keeps a phone that has the app open told of every push, and of what else it asked for, with
 /// a word in between so a phone that went away is noticed. What happened before it began to
 /// wait is not told. In one wake-up `push` comes first, then `playing`, then `favorites`.
-fn wait(connection: &TcpStream, wants: Wants, commands: &UnboundedSender<Asked>) {
+fn wait(
+    connection: &TcpStream,
+    mut sealed: Sealed,
+    wants: Wants,
+    commands: &UnboundedSender<Asked>,
+) {
     let _waiting = phone::Waiting::begin();
     // What plays is followed as `sonora watch --position` follows it, for as long as the phone
     // waits: the receiver goes with this function, and the watch with it.
@@ -326,39 +363,46 @@ fn wait(connection: &TcpStream, wants: Wants, commands: &UnboundedSender<Asked>)
                 }
             }
         }
-        let mut words = String::new();
+        let mut words = Vec::new();
         if now.pushes > seen.pushes {
-            words.push_str("push\n");
+            words.push("push");
         }
         if changed.is_some_and(|at| at.elapsed() >= PLAYING_QUIET) {
             changed = None;
-            words.push_str("playing\n");
+            words.push("playing");
         }
         if wants.favorites && now.favorites > seen.favorites {
-            words.push_str("favorites\n");
+            words.push("favorites");
         }
         // without `playing` every wake-up that brought nothing is the quiet running out
         if words.is_empty() && (!wants.playing || spoke.elapsed() >= QUIET) {
-            words.push_str("ping\n");
+            words.push("ping");
         }
         seen = now;
         if words.is_empty() {
             continue;
         }
-        if (&*connection).write_all(words.as_bytes()).is_err() {
-            return;
+        for word in words {
+            if !say(connection, &mut sealed, word) {
+                return;
+            }
         }
         spoke = Instant::now();
     }
 }
 
-fn follow(connection: &TcpStream, watch: Watch, commands: &UnboundedSender<Asked>) {
+fn follow(
+    connection: &TcpStream,
+    mut sealed: Sealed,
+    watch: Watch,
+    commands: &UnboundedSender<Asked>,
+) {
     let (sink, mut replies) = mpsc::unbounded_channel();
     if commands.send(Asked::Watch(watch, sink)).is_err() {
         return;
     }
     while let Some(reply) = replies.blocking_recv() {
-        if wire::send(&mut &*connection, &reply).is_err() {
+        if !answer_with(connection, &mut sealed, &reply) {
             return;
         }
     }
