@@ -1,8 +1,9 @@
 //! Lets the listener's phone reach this Sonora over the local network. It speaks the same
-//! one-line commands the command line sends, behind a code only the two of them know, and
-//! stays shut until `sonora link` has made that code. The code is never sent: a connection
-//! opens with the two proving to one another that they hold it, and every line after that is
-//! sealed, see [`sealed`].
+//! one-line commands the command line sends, behind a code only the phone holds, and stays
+//! shut until `sonora link` or the settings have made that code. The code is never sent and
+//! not kept here: this Sonora keeps its verifier, a connection opens with the two proving to
+//! one another that the one holds the code and the other the verifier, and every line after
+//! that is sealed, see [`sealed`].
 
 mod sealed;
 
@@ -58,12 +59,19 @@ static DOOR: Mutex<Door> = Mutex::new(Door {
 });
 
 /// `sonora link`: prints what the phone is to be told, making the code on the first call.
+/// The code is printed only then: it is not kept, so a later call cannot say it again.
 pub fn show() -> ExitCode {
-    let Some(code) = state::phone::code_or_new() else {
-        eprintln!("sonora: cannot keep the link code");
-        return ExitCode::FAILURE;
-    };
-    println!("code: {code}");
+    state::phone::derive_with(sealed::verifier);
+    match state::phone::code_or_new() {
+        Some(code) => println!("code: {code}"),
+        None if state::phone::paired() => {
+            println!("code: not kept on this computer; Settings, Phone makes a new one");
+        }
+        None => {
+            eprintln!("sonora: cannot keep the link code");
+            return ExitCode::FAILURE;
+        }
+    }
     if let Some(address) = state::phone::address() {
         println!("address: {address}");
     }
@@ -73,16 +81,16 @@ pub fn show() -> ExitCode {
 
 /// Waits for a code to exist, then answers phones for as long as Sonora runs.
 pub fn start(commands: UnboundedSender<Asked>) {
+    // Before anything asks for a code: the settings page makes one with this too.
+    state::phone::derive_with(sealed::verifier);
     thread::spawn(move || {
-        let code = loop {
+        // A code file an earlier version left is turned into its verifier here, as Sonora starts.
+        while state::phone::verifier().is_none() {
             if commands.is_closed() {
                 return;
             }
-            match state::phone::code() {
-                Some(code) => break code,
-                None => thread::sleep(Duration::from_secs(5)),
-            }
-        };
+            thread::sleep(Duration::from_secs(5));
+        }
         let listener = match TcpListener::bind((Ipv4Addr::UNSPECIFIED, PORT)) {
             Ok(listener) => listener,
             Err(error) => {
@@ -99,8 +107,13 @@ pub fn start(commands: UnboundedSender<Asked>) {
             let Ok(connection) = connection else {
                 continue;
             };
-            let (code, commands) = (code.clone(), commands.clone());
-            thread::spawn(move || serve(&connection, &code, &commands));
+            // Read for each phone, so a code made anew in the settings counts from the next one.
+            let made = state::phone::made();
+            let Some(verifier) = state::phone::verifier() else {
+                continue;
+            };
+            let commands = commands.clone();
+            thread::spawn(move || serve(&connection, &verifier, made, &commands));
         }
     });
 }
@@ -158,7 +171,9 @@ fn judged(right: bool) {
 }
 
 /// Answers one phone: the greeting first, then one command as the instance socket takes it.
-fn serve(connection: &TcpStream, code: &str, commands: &UnboundedSender<Asked>) {
+/// `made` is which code the verifier is of, see [`phone::made`]: a phone that stays connected
+/// is let go once another code has been made.
+fn serve(connection: &TcpStream, verifier: &[u8], made: u64, commands: &UnboundedSender<Asked>) {
     connection.set_read_timeout(Some(PATIENCE)).ok();
     connection.set_nodelay(true).ok();
     let mut reader = BufReader::new(connection);
@@ -176,7 +191,7 @@ fn serve(connection: &TcpStream, code: &str, commands: &UnboundedSender<Asked>) 
         (&*connection).write_all(b"version\n").ok();
         return;
     };
-    let Some((answer, mut sealed)) = sealed::greet(code, offered) else {
+    let Some((answer, mut sealed)) = sealed::greet(verifier, offered) else {
         return;
     };
     if (&*connection)
@@ -200,10 +215,10 @@ fn serve(connection: &TcpStream, code: &str, commands: &UnboundedSender<Asked>) 
         return;
     };
     if let Some(wants) = Wants::read(&line) {
-        return wait(connection, sealed, wants, commands);
+        return wait(connection, sealed, wants, made, commands);
     }
     let reply = match wire::receive::<Request>(&mut line.as_bytes()) {
-        Ok(Request::Watch(watch)) => return follow(connection, sealed, watch, commands),
+        Ok(Request::Watch(watch)) => return follow(connection, sealed, watch, made, commands),
         Ok(request) => {
             let (reply, answered) = oneshot::channel();
             if commands.send(Asked::Once(request, reply)).is_err() {
@@ -315,6 +330,7 @@ fn wait(
     connection: &TcpStream,
     mut sealed: Sealed,
     wants: Wants,
+    made: u64,
     commands: &UnboundedSender<Asked>,
 ) {
     let _waiting = phone::Waiting::begin();
@@ -344,6 +360,10 @@ fn wait(
     let mut spoke = Instant::now();
     loop {
         let now = phone::wait_past(seen, wants.favorites, patience);
+        // Another code was made: this phone proved the old one.
+        if phone::made() != made {
+            return;
+        }
         if let Some(replies) = &mut playing {
             loop {
                 match replies.try_recv() {
@@ -395,6 +415,7 @@ fn follow(
     connection: &TcpStream,
     mut sealed: Sealed,
     watch: Watch,
+    made: u64,
     commands: &UnboundedSender<Asked>,
 ) {
     let (sink, mut replies) = mpsc::unbounded_channel();
@@ -402,7 +423,7 @@ fn follow(
         return;
     }
     while let Some(reply) = replies.blocking_recv() {
-        if !answer_with(connection, &mut sealed, &reply) {
+        if phone::made() != made || !answer_with(connection, &mut sealed, &reply) {
             return;
         }
     }

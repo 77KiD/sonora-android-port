@@ -9,18 +9,40 @@ use super::{Group, SettingsView, Slot};
 
 impl SettingsView {
     /// The phone group: the code and address the Sonora phone app is paired with. The address
-    /// row stands only once there is a code, since no phone is answered before that.
+    /// row stands only once a code has been made, since no phone is answered before that.
     pub(super) fn phone_groups(&self) -> Vec<Group> {
         let mut slots = vec![Slot::PhoneCode];
-        if phone::code().is_some() {
+        if phone::paired() {
             slots.push(Slot::PhoneAddress);
         }
         vec![Group::new("settings-group-phone").rows(slots)]
     }
 
-    /// The pairing code with a button that copies it, or the button that makes one.
+    /// The pairing code with a button that copies it, for as long as this run of Sonora is the
+    /// one that made it; after that, as the code is not kept, that there is one and a button
+    /// that makes another; or the button that makes the first.
     pub(super) fn phone_code_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
         let control = match phone::code() {
+            None if phone::paired() => div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(
+                    Label::new(t!("settings-phone-code-kept"))
+                        .spoken("phone-code-kept")
+                        .text_color(muted),
+                )
+                .child(
+                    Button::new("phone-code-renew")
+                        .label(t!("settings-phone-renew"))
+                        .small()
+                        .outline()
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            phone::renew();
+                            cx.notify();
+                        })),
+                ),
             Some(code) => div()
                 .flex()
                 .items_center()

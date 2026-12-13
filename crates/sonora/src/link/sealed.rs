@@ -1,11 +1,12 @@
 //! How a phone and this Sonora talk without the code ever being sent, and without anyone else
 //! on the network reading or changing what they say.
 //!
-//! Both know the code. They prove it to one another with SRP-6a (RFC 5054, its 2048-bit group,
-//! SHA-256): the phone sends `A`, this Sonora answers `B`, and each works out the same secret
-//! only when its code is the other's. Someone who listens learns nothing of the code, and
-//! someone who takes one side's place gets to try one code a connection, which is what the
-//! door in `link.rs` counts.
+//! The phone knows the code. This Sonora keeps only the code's verifier, a number the code
+//! cannot be read back from short of trying every code. They prove to one another with SRP-6a
+//! (RFC 5054, its 2048-bit group, SHA-256) that the one holds the code and the other its
+//! verifier: the phone sends `A`, this Sonora answers `B`, and each works out the same secret
+//! only then. Someone who listens learns nothing of the code, and someone who takes the
+//! phone's place gets to try one code a connection, which is what the door in `link.rs` counts.
 //!
 //! From the secret come two AES-256-GCM keys, one a direction. Every line after the greeting
 //! is sealed with its direction's key and a counter, and sent as base64: a line that was
@@ -30,8 +31,9 @@ AF874E7303CE53299CCC041C7BC308D82A5698F3A8D0C38271AE35F8E9DBFBB6\
 94B5C803D89F7AE435DE236D525F54759B65E372FCD68EF20FA7111F9E4AFF73";
 /// How many bytes a number of the group is written in.
 const WIDTH: usize = 256;
-/// Mixed into the code, the same on the phone. It keeps nothing secret: the code is not
-/// stored as a verifier anywhere.
+/// Mixed into the code, the same on the phone and for every Sonora. It keeps nothing secret,
+/// so the same code has the same verifier everywhere: what guards a verifier that was read
+/// off this computer is only how many codes there are to try.
 const SALT: &[u8] = b"sonora-link";
 const NAME: &[u8] = b"sonora:";
 /// What each direction's key is named by.
@@ -131,11 +133,29 @@ impl Sealed {
     }
 }
 
-/// Answers a phone's greeting. `offered` is its `A` in base64. Gives the line to answer with,
-/// this Sonora's `B`, and the connection as it is from then on. `None` when what was offered is
-/// no number a phone would send.
-pub fn greet(code: &str, offered: &str) -> Option<(String, Sealed)> {
+/// What this Sonora keeps of a code: `v` of SRP-6a, as its `WIDTH` bytes. A phone that holds
+/// the code can be told from one that does not with it, and the code is not in it.
+pub fn verifier(code: &str) -> Option<Vec<u8>> {
     let modulus = group();
+    if modulus == BigUint::ZERO {
+        return None;
+    }
+    Some(padded(&BigUint::from(2u8).modpow(&private(code), &modulus)))
+}
+
+/// Answers a phone's greeting. `verifier` is what [`verifier`] made of the code and `offered`
+/// is the phone's `A` in base64. Gives the line to answer with, this Sonora's `B`, and the
+/// connection as it is from then on. `None` when what was offered is no number a phone would
+/// send, or the verifier is none that was made here.
+pub fn greet(verifier: &[u8], offered: &str) -> Option<(String, Sealed)> {
+    let modulus = group();
+    if verifier.len() != WIDTH {
+        return None;
+    }
+    let verifier = BigUint::from_bytes_be(verifier);
+    if verifier == BigUint::ZERO || verifier >= modulus {
+        return None;
+    }
     let theirs = STANDARD.decode(offered.trim()).ok()?;
     if theirs.len() != WIDTH {
         return None;
@@ -146,7 +166,6 @@ pub fn greet(code: &str, offered: &str) -> Option<(String, Sealed)> {
         return None;
     }
     let generator = BigUint::from(2u8);
-    let verifier = generator.modpow(&private(code), &modulus);
     let own = random()?;
     let ours = (multiplier(&modulus) * &verifier + generator.modpow(&own, &modulus)) % &modulus;
     let scrambler = BigUint::from_bytes_be(&hashed(&[&padded(&theirs), &padded(&ours)]));
@@ -209,7 +228,7 @@ mod tests {
 
     fn met(computer: &str, phone: &str) -> (Sealed, Sealed) {
         let (offered, greeting) = phone::greeting().unwrap();
-        let (answer, there) = greet(computer, &offered).unwrap();
+        let (answer, there) = greet(&verifier(computer).unwrap(), &offered).unwrap();
         (greeting.answered(phone, &answer).unwrap(), there)
     }
 
@@ -272,14 +291,44 @@ mod tests {
 
     #[test]
     fn a_greeting_that_gives_the_secret_away_is_refused() {
+        let kept = verifier("ABCD2345").unwrap();
         let zero = STANDARD.encode(vec![0u8; WIDTH]);
-        assert!(greet("ABCD2345", &zero).is_none());
+        assert!(greet(&kept, &zero).is_none());
         let whole = STANDARD.encode(padded(&group()));
-        assert!(greet("ABCD2345", &whole).is_none());
-        assert!(greet("ABCD2345", "").is_none());
-        assert!(greet("ABCD2345", "ABCD2345").is_none());
+        assert!(greet(&kept, &whole).is_none());
+        assert!(greet(&kept, "").is_none());
+        assert!(greet(&kept, "ABCD2345").is_none());
         let (_, greeting) = phone::greeting().unwrap();
         assert!(greeting.answered("ABCD2345", &zero).is_none());
+    }
+
+    #[test]
+    fn the_verifier_holds_no_code_and_is_the_code_s_own() {
+        let kept = verifier("ABCD2345").unwrap();
+        assert_eq!(kept.len(), WIDTH);
+        assert_eq!(kept, verifier("ABCD2345").unwrap());
+        assert_ne!(kept, verifier("ABCD2346").unwrap());
+        // As worked out apart from this code, and what the phone app's tests hold its side to.
+        let print: String = hashed(&[&kept])
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(
+            print,
+            "7ca96ad4933f4e65e144d07dcc8272818755ada0fccc486545a5323e8ae1b39b"
+        );
+        assert!(!kept.windows(8).any(|window| window == b"ABCD2345"));
+        assert!(!STANDARD.encode(&kept).contains("ABCD2345"));
+    }
+
+    #[test]
+    fn a_verifier_that_was_not_made_here_answers_no_phone() {
+        let (offered, _) = phone::greeting().unwrap();
+        assert!(greet(&[], &offered).is_none());
+        assert!(greet(b"ABCD2345", &offered).is_none());
+        assert!(greet(&vec![0u8; WIDTH], &offered).is_none());
+        assert!(greet(&padded(&group()), &offered).is_none());
+        assert!(greet(&vec![0xffu8; WIDTH], &offered).is_none());
     }
 
     #[test]

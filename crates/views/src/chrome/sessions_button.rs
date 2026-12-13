@@ -251,7 +251,7 @@ impl Render for SessionsButton {
         let state = self.devices.read(cx);
         let connect = state.available();
         let listening = self.listening.read(cx);
-        if !connect && !listening.available(cx) && state::phone::code().is_none() {
+        if !connect && !listening.available(cx) && !state::phone::paired() {
             return div().into_any_element();
         }
 
@@ -277,7 +277,7 @@ impl Render for SessionsButton {
         items.extend(self.members_item(window, cx));
         items.extend(self.session_items(cx));
         // with a phone paired, what plays here can be sent on to it
-        if state::phone::code().is_some() {
+        if state::phone::paired() {
             items.push(MenuItem::separator("phone-separator"));
             items.push(
                 MenuItem::new("phone-push", t!("devices-phone-push"))

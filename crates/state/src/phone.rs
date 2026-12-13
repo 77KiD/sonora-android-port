@@ -1,56 +1,156 @@
-//! What the Sonora phone app is told to reach this computer: a code only the two of them
-//! know, kept in the data folder, and the address this computer has on the local network.
+//! What the Sonora phone app is told to reach this computer: a code only the phone keeps, and
+//! the address this computer has on the local network.
+//!
+//! The code is shown once, when it is made, and is not kept: the data folder holds its
+//! verifier, which tells a phone that has the code from one that has not and from which the
+//! code cannot be read back short of trying every code. Whoever reads the folder can so not
+//! pair a phone of their own with what they find there.
 
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 
 /// The port phones are answered on.
 pub const PORT: u16 = 47855;
 /// Letters and digits that are not mistaken for one another when read off a screen.
 const ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const LENGTH: usize = 8;
+/// The file an earlier version kept the code itself in.
+const CODE_FILE: &str = "link.code";
+const VERIFIER_FILE: &str = "link.verifier";
+/// How many bytes a verifier is.
+const VERIFIER: usize = 256;
 
-/// The code once it has been read, so a page that shows it does not read the file each frame.
-static KEPT: Mutex<Option<String>> = Mutex::new(None);
+/// Makes a code's verifier. The link, which does the proving, gives it at start.
+pub type Derive = fn(&str) -> Option<Vec<u8>>;
 
-fn file() -> PathBuf {
+static DERIVE: OnceLock<Derive> = OnceLock::new();
+/// The verifier once it has been read, so a page that asks does not read the file each frame.
+static KEPT: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+/// The code made in this run of Sonora, for the page that shows it. It is nowhere else.
+static FRESH: Mutex<Option<String>> = Mutex::new(None);
+/// How many codes have been made in this run: a phone that proved an earlier one is let go.
+static MADE: AtomicU64 = AtomicU64::new(0);
+
+fn folder() -> PathBuf {
     dirs::data_local_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join("sonora")
-        .join("link.code")
 }
 
-/// The code phones pair with, or `None` while none has been made.
-pub fn code() -> Option<String> {
-    let mut kept = KEPT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+fn locked<T>(kept: &'static Mutex<T>) -> MutexGuard<'static, T> {
+    kept.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Says how a code's verifier is made. Called once, before a code is asked for.
+pub fn derive_with(derive: Derive) {
+    let _ = DERIVE.set(derive);
+}
+
+/// The verifier in `folder`, or `None` when there is none or the file holds something else.
+fn read(folder: &Path) -> Option<Vec<u8>> {
+    let text = std::fs::read_to_string(folder.join(VERIFIER_FILE)).ok()?;
+    let verifier = STANDARD.decode(text.trim()).ok()?;
+    (verifier.len() == VERIFIER).then_some(verifier)
+}
+
+/// Keeps `verifier` in `folder`. The file is whole or not there: it is written beside its
+/// place and moved into it.
+fn write(folder: &Path, verifier: &[u8]) -> Option<()> {
+    std::fs::create_dir_all(folder).ok()?;
+    let part = folder.join(format!("{VERIFIER_FILE}.part"));
+    std::fs::write(&part, STANDARD.encode(verifier)).ok()?;
+    if std::fs::rename(&part, folder.join(VERIFIER_FILE)).is_err() {
+        let _ = std::fs::remove_file(&part);
+        return None;
+    }
+    Some(())
+}
+
+/// The verifier kept in `folder`. A code an earlier version left there in clear is turned into
+/// its verifier and the code file removed, so the phones paired with it stay paired. The code
+/// file goes only after the verifier is kept; one that could not be removed then is removed
+/// the next time.
+fn load(folder: &Path, derive: Option<Derive>) -> Option<Vec<u8>> {
+    let code = folder.join(CODE_FILE);
+    if let Some(verifier) = read(folder) {
+        let _ = std::fs::remove_file(code);
+        return Some(verifier);
+    }
+    let left = std::fs::read_to_string(&code).ok()?;
+    let left = left.trim();
+    if left.len() != LENGTH || !left.bytes().all(|letter| ALPHABET.contains(&letter)) {
+        return None;
+    }
+    let verifier = derive?(left).filter(|verifier| verifier.len() == VERIFIER)?;
+    write(folder, &verifier)?;
+    if let Err(error) = std::fs::remove_file(&code) {
+        log::warn!("link: the old code file could not be removed: {error}");
+    }
+    Some(verifier)
+}
+
+/// Makes a code and keeps its verifier in `folder`, in place of any there was.
+fn make(folder: &Path, derive: Option<Derive>) -> Option<(String, Vec<u8>)> {
+    let mut random = [0u8; LENGTH];
+    getrandom::fill(&mut random).ok()?;
+    let code: String = random
+        .iter()
+        .map(|byte| ALPHABET[usize::from(byte & 31)] as char)
+        .collect();
+    let verifier = derive?(&code).filter(|verifier| verifier.len() == VERIFIER)?;
+    write(folder, &verifier)?;
+    let _ = std::fs::remove_file(folder.join(CODE_FILE));
+    Some((code, verifier))
+}
+
+/// What is kept of the code phones pair with, or `None` while none has been made.
+pub fn verifier() -> Option<Vec<u8>> {
+    let mut kept = locked(&KEPT);
     if kept.is_none() {
-        let read = std::fs::read_to_string(file()).ok()?;
-        let read = read.trim();
-        if read.len() != LENGTH || !read.bytes().all(|letter| ALPHABET.contains(&letter)) {
-            return None;
-        }
-        *kept = Some(read.to_owned());
+        *kept = load(&folder(), DERIVE.get().copied());
     }
     kept.clone()
 }
 
-/// The code phones pair with, made now when there is none yet.
+/// Whether a code has been made, so phones are answered.
+pub fn paired() -> bool {
+    verifier().is_some()
+}
+
+/// The code, while this run of Sonora is the one that made it: it is shown until Sonora closes
+/// and cannot be shown again after.
+pub fn code() -> Option<String> {
+    locked(&FRESH).clone()
+}
+
+/// Which code phones are held to, counted from the start of this run.
+pub fn made() -> u64 {
+    MADE.load(Ordering::SeqCst)
+}
+
+/// The code made in this run, or one made now when none has ever been made. `None` when a code
+/// was made in an earlier run, as it is not kept, and when one cannot be kept.
 pub fn code_or_new() -> Option<String> {
-    code().or_else(|| {
-        let mut random = [0u8; LENGTH];
-        getrandom::fill(&mut random).ok()?;
-        let made: String = random
-            .iter()
-            .map(|byte| ALPHABET[usize::from(byte & 31)] as char)
-            .collect();
-        let path = file();
-        std::fs::create_dir_all(path.parent()?).ok()?;
-        std::fs::write(path, &made).ok()?;
-        code()
-    })
+    if paired() {
+        return code();
+    }
+    renew()
+}
+
+/// Makes a new code in place of the one there was. Phones paired with the old one are no
+/// longer answered until they are given the new one.
+pub fn renew() -> Option<String> {
+    let (code, verifier) = make(&folder(), DERIVE.get().copied())?;
+    *locked(&KEPT) = Some(verifier);
+    *locked(&FRESH) = Some(code.clone());
+    MADE.fetch_add(1, Ordering::SeqCst);
+    Some(code)
 }
 
 /// The address this computer has on the network it reaches others through. Nothing is sent.
@@ -95,7 +195,7 @@ impl Drop for Waiting {
 }
 
 fn news() -> MutexGuard<'static, News> {
-    NEWS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    locked(&NEWS)
 }
 
 /// Asks every waiting phone to go on with what plays here. `false` when no phone waits.
@@ -129,4 +229,92 @@ pub fn wait_past(seen: News, favorites: bool, patience: Duration) -> News {
         })
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     *now
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Stands in for the link's verifier: as long as one, and the code's own.
+    fn derive(code: &str) -> Option<Vec<u8>> {
+        let mut verifier = vec![0x5au8; VERIFIER];
+        for (at, letter) in code.bytes().enumerate() {
+            verifier[at * 7] ^= letter.rotate_left(3) ^ 0xa5;
+        }
+        Some(verifier)
+    }
+
+    fn holds(folder: &Path, text: &str) -> bool {
+        std::fs::read_dir(folder).unwrap().any(|entry| {
+            let body = std::fs::read(entry.unwrap().path()).unwrap();
+            body.windows(text.len())
+                .any(|window| window == text.as_bytes())
+        })
+    }
+
+    #[test]
+    fn a_code_that_is_made_is_not_kept() {
+        let folder = tempfile::tempdir().unwrap();
+        let (code, verifier) = make(folder.path(), Some(derive)).unwrap();
+        assert_eq!(code.len(), LENGTH);
+        assert!(code.bytes().all(|letter| ALPHABET.contains(&letter)));
+        assert_eq!(verifier, derive(&code).unwrap());
+        assert_eq!(load(folder.path(), Some(derive)), Some(verifier.clone()));
+        // read again without the link having said how verifiers are made, as the page might
+        assert_eq!(load(folder.path(), None), Some(verifier));
+        assert!(!holds(folder.path(), &code));
+        assert!(!folder.path().join(CODE_FILE).exists());
+        assert!(!folder.path().join(format!("{VERIFIER_FILE}.part")).exists());
+    }
+
+    #[test]
+    fn a_code_an_earlier_version_kept_becomes_its_verifier() {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join(CODE_FILE), "ABCD2345\n").unwrap();
+        // before the link has said how, nothing is touched
+        assert_eq!(load(folder.path(), None), None);
+        assert!(folder.path().join(CODE_FILE).exists());
+        let verifier = load(folder.path(), Some(derive)).unwrap();
+        assert_eq!(verifier, derive("ABCD2345").unwrap());
+        assert!(!folder.path().join(CODE_FILE).exists());
+        assert!(!holds(folder.path(), "ABCD2345"));
+        assert_eq!(load(folder.path(), Some(derive)), Some(verifier));
+    }
+
+    #[test]
+    fn a_code_file_left_beside_a_verifier_is_removed() {
+        let folder = tempfile::tempdir().unwrap();
+        let (_, verifier) = make(folder.path(), Some(derive)).unwrap();
+        std::fs::write(folder.path().join(CODE_FILE), "ABCD2345").unwrap();
+        assert_eq!(load(folder.path(), Some(derive)), Some(verifier));
+        assert!(!folder.path().join(CODE_FILE).exists());
+    }
+
+    #[test]
+    fn a_new_code_takes_the_old_one_s_place() {
+        let folder = tempfile::tempdir().unwrap();
+        let (first, kept) = make(folder.path(), Some(derive)).unwrap();
+        let (second, verifier) = make(folder.path(), Some(derive)).unwrap();
+        assert_ne!(first, second);
+        assert_ne!(kept, verifier);
+        assert_eq!(load(folder.path(), Some(derive)), Some(verifier));
+    }
+
+    #[test]
+    fn what_is_no_code_or_no_verifier_pairs_nothing() {
+        let folder = tempfile::tempdir().unwrap();
+        assert_eq!(load(folder.path(), Some(derive)), None);
+        for left in ["", "abcd2345", "ABCD234", "ABCD23450", "ABCD234O"] {
+            std::fs::write(folder.path().join(CODE_FILE), left).unwrap();
+            assert_eq!(load(folder.path(), Some(derive)), None, "{left}");
+            assert!(folder.path().join(CODE_FILE).exists());
+        }
+        std::fs::remove_file(folder.path().join(CODE_FILE)).unwrap();
+        for kept in ["", "ABCD2345", "not base64 !", &STANDARD.encode([1u8; 255])] {
+            std::fs::write(folder.path().join(VERIFIER_FILE), kept).unwrap();
+            assert_eq!(load(folder.path(), Some(derive)), None, "{kept}");
+        }
+        // and a code cannot be made before the link has said how its verifier is made
+        assert_eq!(make(folder.path(), None), None);
+    }
 }
