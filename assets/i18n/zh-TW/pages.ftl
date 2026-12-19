@@ -152,7 +152,22 @@ search-saved =
 # song page
 song-eyebrow = 歌曲
 song-view-album = 檢視專輯
+song-on-album = 收錄於《{ $album }》
+song-similar = 更多相似歌曲
+song-waveform = 波形
+song-yours = 你的紀錄
+song-yours-plays = { $count ->
+   *[other] 播放過 { $count } 次
+}
+song-yours-liked = 於 { $date } 收藏
+song-yours-playlists = { $count ->
+   *[other] 已在你的播放清單中
+}
+song-show-in-folder = 在資料夾中顯示
 song-album-artist = 專輯藝人
+song-streams-count = { $count ->
+   *[other] { $shown } 次播放
+}
 song-description = 說明
 song-position = 位置
 song-label = 唱片公司

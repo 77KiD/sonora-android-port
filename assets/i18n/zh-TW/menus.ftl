@@ -29,6 +29,9 @@ menu-move-to-folder = 移至資料夾
 menu-folder-top = 不放入資料夾
 menu-view-details = 檢視詳情
 menu-copy-link = 複製連結
+menu-copy-link-universal = Sonora
+menu-copy-link-universal-hint = 透過 sono.rs 在任何服務上開啟
+menu-copy-local-path = 本機路徑
 menu-select-all = 全選
 menu-remove-from-queue = 從播放佇列中移除
 menu-export-playlist = 匯出播放清單…
@@ -39,6 +42,7 @@ menu-make-playlist-private = 設為私密
 menu-play-artist = 播放藝人
 menu-play-album = 播放專輯
 menu-play-playlist = 播放播放清單
+menu-play-station = 播放電台
 
 # playlist editor
 menu-copy-link-none = 此項沒有可分享的連結

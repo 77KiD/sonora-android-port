@@ -170,6 +170,9 @@ likers-two = { $first } 和 { $second } 喜歡
 likers-more = { $first }、{ $second } 和你追蹤的其他 { $others ->
    *[other] { $others } 人
 } 喜歡
+mini-player-title = Sonora 迷你播放器
+mini-player-new = 開啟迷你播放器
+mini-player-main = 顯示主視窗
 # radio playback
 player-previous-station = 上一個電台
 player-next-station = 下一個電台

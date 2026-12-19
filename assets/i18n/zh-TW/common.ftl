@@ -90,10 +90,12 @@ toolbar-menu = 工具列
 toolbar-sidebar = 側邊欄
 toolbar-sidebar-right = 歌詞與佇列
 panels-slot-title-start = 標題列（開頭）
+panels-slot-title-center = 標題列（中央）
 panels-slot-title-end = 標題列（結尾）
 panels-slot-sidebar = 側邊欄
 panels-slot-library = 側邊欄音樂庫
 panels-slot-player = 播放列
+panels-slot-player-end = 播放列（結尾）
 library-liked-songs = 收藏
 library-no-songs = 還沒有收藏的歌曲
 library-no-albums = 還沒有儲存的專輯
@@ -275,7 +277,8 @@ nav-radio = 電台
 filter-stations = 篩選電台
 stations-empty = 輸入串流網址以新增電台，或匯入電台清單。
 stations-not-loaded = 無法載入電台。
-kind-station = 電台
+kind-station = 網路電台
+kind-provider-station = 電台
 count-releases = { $count ->
    *[other] { $count } 張作品
 }
