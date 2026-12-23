@@ -1,0 +1,28 @@
+name: Build Sonora Desktop Extras for Windows
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - feat/link-0.55.1
+    paths:
+      - .github/workflows/desktop-extras-windows.yml
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build Windows x64
+        run: cargo build --release --locked --package sonora --target x86_64-pc-windows-msvc --jobs 2
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sonora-desktop-extras-0.55.1-windows-x64
+          path: target/x86_64-pc-windows-msvc/release/sonora.exe
+          if-no-files-found: error
